@@ -1032,6 +1032,7 @@ impl BufferInputCallbackAsync for MatrixRoom {
                 if let Some(arguments) = sed_edit_arguments(&input) {
                     match EditCommand::parse_arguments(
                         &buffer,
+                        &self.own_user_id,
                         Some(vec![arguments]),
                         self.edit_regex(),
                     ) {
@@ -1073,6 +1074,10 @@ fn sed_edit_arguments(input: &str) -> Option<&str> {
 }
 
 impl MatrixRoom {
+    pub(crate) fn own_user_id(&self) -> OwnedUserId {
+        self.own_user_id.clone()
+    }
+
     pub(crate) fn edit_regex(&self) -> bool {
         self.config.borrow().input().edit_regex()
     }

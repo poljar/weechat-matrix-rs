@@ -1,5 +1,7 @@
 use clap::{App as Argparse, AppSettings as ArgParseSettings, Arg};
-use matrix_sdk::ruma::{EventId, OwnedEventId};
+use std::collections::HashSet;
+
+use matrix_sdk::ruma::{EventId, OwnedEventId, UserId};
 use fancy_regex::{Captures, Regex};
 use weechat::{
     buffer::Buffer,
@@ -8,7 +10,7 @@ use weechat::{
 };
 
 use super::parse_and_run;
-use crate::{room::thread_root_localvar, Servers};
+use crate::{room::thread_root_localvar, utils::ToTag, Servers};
 
 const EVENT_ID_TAG_PREFIX: &str = "matrix_id_";
 
@@ -264,6 +266,48 @@ fn parse_edit_text(text: &str) -> Result<EditText<'_>, String> {
     }
 }
 
+/// The event ID tagged on a line, if it is an unredacted event.
+fn line_event_id(tags: &[String]) -> Option<OwnedEventId> {
+    if tags.iter().any(|tag| tag == "matrix_redacted") {
+        return None;
+    }
+    tags.iter()
+        .find_map(|tag| tag.strip_prefix(EVENT_ID_TAG_PREFIX))
+        .and_then(|event_id| EventId::parse(event_id).ok())
+}
+
+/// The own user's unredacted events in `lines` (newest first), each once,
+/// keeping those with a line matching `pattern` if one is given.
+fn own_event_ids(
+    lines: &[(Vec<String>, String)],
+    own_tag: &str,
+    pattern: Option<&Pattern>,
+) -> Vec<OwnedEventId> {
+    let mut seen = HashSet::new();
+
+    lines
+        .iter()
+        .filter(|(tags, _)| tags.iter().any(|tag| tag == own_tag))
+        .filter(|(_, text)| pattern.map_or(true, |p| p.is_match(text)))
+        .filter_map(|(tags, _)| line_event_id(tags))
+        .filter(|event_id| seen.insert(event_id.clone()))
+        .collect()
+}
+
+/// Whether `event_id` is shown in `lines` and was sent by someone else.
+fn is_shown_from_someone_else(
+    lines: &[(Vec<String>, String)],
+    event_id: &EventId,
+    own_tag: &str,
+) -> bool {
+    let event_tag = format!("{EVENT_ID_TAG_PREFIX}{event_id}");
+
+    lines
+        .iter()
+        .find(|(tags, _)| tags.contains(&event_tag))
+        .is_some_and(|(tags, _)| !tags.iter().any(|tag| tag == own_tag))
+}
+
 pub struct EditCommand {
     servers: Servers,
 }
@@ -299,31 +343,17 @@ impl EditCommand {
         )
     }
 
-    fn latest_event_id(buffer: &Buffer) -> Option<OwnedEventId> {
-        Self::event_id_at_index(buffer, 1)
-    }
-
-    fn event_id_at_index(
-        buffer: &Buffer,
-        index: usize,
-    ) -> Option<OwnedEventId> {
+    /// The buffer's lines, newest first, as tags and uncolored text.
+    fn lines_newest_first(buffer: &Buffer) -> Vec<(Vec<String>, String)> {
         buffer
             .lines()
             .rev()
-            .filter_map(|line| {
-                let tags = line.tags();
-
-                if tags.iter().any(|tag| tag.as_ref() == "matrix_redacted") {
-                    return None;
-                }
-
-                tags.iter()
-                    .find_map(|tag| {
-                        tag.as_ref().strip_prefix(EVENT_ID_TAG_PREFIX)
-                    })
-                    .and_then(|event_id| EventId::parse(event_id).ok())
+            .map(|line| {
+                let tags =
+                    line.tags().iter().map(|tag| tag.to_string()).collect();
+                (tags, Weechat::remove_color(&line.message()))
             })
-            .nth(index.saturating_sub(1))
+            .collect()
     }
 
     fn parse_index(argument: &str) -> Option<usize> {
@@ -349,35 +379,31 @@ impl EditCommand {
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
-    /// The most recent unredacted event with a line matching `pattern`,
-    /// with the event's whole text.
+    /// The most recent of the own user's unredacted events with a line
+    /// matching `pattern`, with the event's whole text.
     fn event_matching_pattern(
         buffer: &Buffer,
+        own_tag: &str,
         pattern: &Pattern,
     ) -> Option<(OwnedEventId, String)> {
-        let event_id = buffer.lines().rev().find_map(|line| {
-            let tags = line.tags();
-
-            if tags.iter().any(|tag| tag.as_ref() == "matrix_redacted")
-                || !pattern.is_match(&Weechat::remove_color(&line.message()))
-            {
-                return None;
-            }
-
-            tags.iter()
-                .find_map(|tag| tag.as_ref().strip_prefix(EVENT_ID_TAG_PREFIX))
-                .and_then(|event_id| EventId::parse(event_id).ok())
-        })?;
+        let lines = Self::lines_newest_first(buffer);
+        let event_id = own_event_ids(&lines, own_tag, Some(pattern))
+            .into_iter()
+            .next()?;
         let message = Self::message_of_event(buffer, &event_id)?;
 
         Some((event_id, message))
     }
 
+    /// Only messages sent by `own_user_id` can be edited.
     pub(crate) fn parse_arguments(
         buffer: &Buffer,
+        own_user_id: &UserId,
         arguments: Option<Vec<&str>>,
         regex: bool,
     ) -> Result<(OwnedEventId, String), String> {
+        let own_tag = own_user_id.to_tag();
+        let lines = Self::lines_newest_first(buffer);
         let Some(arguments) =
             arguments.filter(|arguments| !arguments.is_empty())
         else {
@@ -395,11 +421,19 @@ impl EditCommand {
         }
 
         let target = if let Ok(event_id) = EventId::parse(*first) {
+            if is_shown_from_someone_else(&lines, &event_id, &own_tag) {
+                return Err(format!("Event {event_id} is not your message."));
+            }
             Some(event_id)
         } else if let Some(index) = Self::parse_index(first) {
-            Some(Self::event_id_at_index(buffer, index).ok_or_else(|| {
-                format!("No Matrix event found at edit index {}.", first)
-            })?)
+            Some(
+                own_event_ids(&lines, &own_tag, None)
+                    .into_iter()
+                    .nth(index - 1)
+                    .ok_or_else(|| {
+                        format!("No message of yours at edit index {first}.")
+                    })?,
+            )
         } else {
             None
         };
@@ -454,10 +488,10 @@ impl EditCommand {
             ) => {
                 let matcher = Pattern::new(pattern, flags, regex)?;
                 let (event_id, original) = Self::event_matching_pattern(
-                    buffer, &matcher,
+                    buffer, &own_tag, &matcher,
                 )
                 .ok_or_else(|| {
-                    format!("No unredacted Matrix event matches /{pattern}/.")
+                    format!("No message of yours matches /{pattern}/.")
                 })?;
                 let message = matcher.substitute(
                     &original,
@@ -470,19 +504,19 @@ impl EditCommand {
             (None, EditText::PatternThenMessage { pattern, message }) => {
                 let matcher = Pattern::new(pattern, "", regex)?;
                 let (event_id, _) = Self::event_matching_pattern(
-                    buffer, &matcher,
+                    buffer, &own_tag, &matcher,
                 )
                 .ok_or_else(|| {
-                    format!("No unredacted Matrix event matches /{pattern}/.")
+                    format!("No message of yours matches /{pattern}/.")
                 })?;
 
                 (event_id, message.to_owned())
             }
             (None, EditText::Message(message)) => {
-                let event_id =
-                    Self::latest_event_id(buffer).ok_or_else(|| {
-                        "No Matrix event found to edit.".to_owned()
-                    })?;
+                let event_id = own_event_ids(&lines, &own_tag, None)
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "No message of yours to edit.".to_owned())?;
 
                 (event_id, message.to_owned())
             }
@@ -529,8 +563,15 @@ impl EditCommand {
 impl CommandCallback for EditCommand {
     fn callback(&mut self, _: &Weechat, buffer: &Buffer, arguments: Args) {
         parse_and_run(Self::parser(), arguments, |args| {
+            let Some(room) = self.servers.find_room(buffer) else {
+                Weechat::print(
+                    "The /edit command needs to be run in a Matrix room buffer.",
+                );
+                return;
+            };
             match Self::parse_arguments(
                 buffer,
+                &room.own_user_id(),
                 args.values_of("arguments").map(|v| v.collect()),
                 self.edit_regex(buffer),
             ) {
@@ -698,6 +739,60 @@ mod tests {
         let pattern = Pattern::new("/edit", "", true).unwrap();
         assert!(pattern.is_match("Something like /edit /pattern/replacement/"));
         assert!(!pattern.is_match("Something like /reply /pattern/"));
+    }
+
+    fn line(event: &str, sender: &str, text: &str) -> (Vec<String>, String) {
+        (
+            vec![
+                format!("matrix_id_{event}"),
+                format!("matrix_sender_{sender}"),
+            ],
+            text.to_owned(),
+        )
+    }
+
+    #[test]
+    fn only_own_messages_are_selected_and_counted_once() {
+        use super::{is_shown_from_someone_else, own_event_ids};
+        use matrix_sdk::ruma::event_id;
+
+        let me = "@me:example.org";
+        let other = "@other:example.org";
+        let own_tag = format!("matrix_sender_{me}");
+        // Newest first: someone else's matching message, then a
+        // three-line message of mine, then an older one of mine.
+        let lines = vec![
+            line("$c:x", other, "teh latest"),
+            line("$b:x", me, "line three"),
+            line("$b:x", me, "line two teh"),
+            line("$b:x", me, "line one"),
+            line("$a:x", me, "teh oldest"),
+        ];
+
+        assert_eq!(
+            own_event_ids(&lines, &own_tag, None),
+            vec![event_id!("$b:x").to_owned(), event_id!("$a:x").to_owned()]
+        );
+        let pattern = Pattern::new("teh", "", true).unwrap();
+        assert_eq!(
+            own_event_ids(&lines, &own_tag, Some(&pattern)).first(),
+            Some(&event_id!("$b:x").to_owned())
+        );
+        assert!(is_shown_from_someone_else(
+            &lines,
+            event_id!("$c:x"),
+            &own_tag
+        ));
+        assert!(!is_shown_from_someone_else(
+            &lines,
+            event_id!("$b:x"),
+            &own_tag
+        ));
+        assert!(!is_shown_from_someone_else(
+            &lines,
+            event_id!("$z:x"),
+            &own_tag
+        ));
     }
 
     #[test]
