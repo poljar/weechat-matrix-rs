@@ -743,6 +743,19 @@ fn thread_root_from_event(
     })
 }
 
+/// Whether `event` is a new message that reopens a closed room buffer.
+fn reopens_closed_buffer(event: &AnySyncTimelineEvent) -> bool {
+    let AnySyncTimelineEvent::MessageLike(event) = event else {
+        return false;
+    };
+    !event.is_edit()
+        && !matches!(
+            event,
+            AnySyncMessageLikeEvent::Reaction(_)
+                | AnySyncMessageLikeEvent::RoomRedaction(_)
+        )
+}
+
 fn rendered_root_to_seed<'a>(
     event_id: Option<&'a EventId>,
     thread_root: Option<&EventId>,
@@ -3637,7 +3650,11 @@ impl MatrixRoom {
     }
 
     pub async fn handle_sync_room_event(&self, event: AnySyncTimelineEvent) {
-        self.ensure_buffer();
+        // Only a new message brings a closed buffer back; state changes,
+        // reactions, edits and redactions of old messages don't.
+        if reopens_closed_buffer(&event) {
+            self.ensure_buffer();
+        }
         self.set_prev_batch();
 
         *self.latest_event_id.borrow_mut() = Some(match &event {
@@ -3777,7 +3794,6 @@ impl MatrixRoom {
         event: &AnySyncStateEvent,
         _state_event: bool,
     ) {
-        self.ensure_buffer();
         self.members
             .mark_active(event.sender(), event.origin_server_ts());
 
