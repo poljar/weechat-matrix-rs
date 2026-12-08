@@ -555,6 +555,100 @@ fn make_emote_message_content(
     content
 }
 
+/// Turn `nick:` at the start of the input and `@nick` anywhere into Markdown
+/// links to the member's matrix.to URL, which clients show as mention pills.
+/// Returns the new input and the mentioned users.
+fn link_mentions(
+    input: &str,
+    members: &[(String, OwnedUserId)],
+) -> (String, Vec<OwnedUserId>) {
+    let mut members: Vec<_> = members
+        .iter()
+        .filter(|(nick, _)| !nick.is_empty())
+        .collect();
+    members.sort_by_key(|(nick, _)| std::cmp::Reverse(nick.len()));
+
+    let match_at = |text: &str| {
+        members.iter().copied().find(|(nick, _)| {
+            text.get(..nick.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(nick))
+                && text[nick.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+        })
+    };
+
+    let mut output = String::with_capacity(input.len());
+    let mut mentioned: Vec<OwnedUserId> = Vec::new();
+    let mut add_link =
+        |output: &mut String, nick: &str, user_id: &OwnedUserId| {
+            output.push_str(&mention_link(nick, user_id));
+            if !mentioned.contains(user_id) {
+                mentioned.push(user_id.clone());
+            }
+        };
+
+    let mut rest = input;
+    if let Some((nick, user_id)) = match_at(rest) {
+        if rest[nick.len()..].starts_with([':', ',']) {
+            add_link(&mut output, nick, user_id);
+            rest = &rest[nick.len()..];
+        }
+    }
+
+    let mut in_code = false;
+    let mut previous = output.chars().last();
+    while let Some(c) = rest.chars().next() {
+        if c == '`' {
+            in_code = !in_code;
+        }
+        if c == '@'
+            && !in_code
+            && previous.is_none_or(|p| p.is_whitespace() || p == '(')
+        {
+            if let Some((nick, user_id)) = match_at(&rest[1..]) {
+                add_link(&mut output, nick, user_id);
+                rest = &rest[1 + nick.len()..];
+                previous = nick.chars().last();
+                continue;
+            }
+        }
+        output.push(c);
+        previous = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+
+    (output, mentioned)
+}
+
+/// Whether the input mentions `@room` as a word of its own.
+fn mentions_room(input: &str) -> bool {
+    input.match_indices("@room").any(|(start, found)| {
+        let before = input[..start].chars().last();
+        let after = input[start + found.len()..].chars().next();
+        // Text in backticks is code, as in `link_mentions`.
+        let in_code = input[..start].matches('`').count() % 2 == 1;
+        !in_code
+            && before.is_none_or(|c| c.is_whitespace() || c == '(')
+            && after.is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    })
+}
+
+/// A Markdown link to a user, labelled with their display name.
+fn mention_link(nick: &str, user_id: &UserId) -> String {
+    // Ambiguous nicks look like "Name (@user:server)".
+    let name = nick.strip_suffix(&format!(" ({user_id})")).unwrap_or(nick);
+    let mut label = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '\\' | '[' | ']' | '*' | '_' | '`' | '~') {
+            label.push('\\');
+        }
+        label.push(c);
+    }
+    format!("[{label}](https://matrix.to/#/{user_id})")
+}
+
 fn with_mentions(
     mut content: RoomMessageEventContent,
     mentioned_user_ids: Vec<OwnedUserId>,
@@ -562,7 +656,60 @@ fn with_mentions(
     content.mentions = Some(matrix_sdk::ruma::events::Mentions::with_user_ids(
         mentioned_user_ids,
     ));
+    // Like Element, the plain body names the user; the link stays in the
+    // formatted body.
+    if let MessageType::Text(text) = &mut content.msgtype {
+        text.body = plain_mention_body(&text.body);
+    }
     content
+}
+
+/// `text` with each mention link made by `mention_link` replaced by its
+/// display name.
+fn plain_mention_body(text: &str) -> String {
+    const TARGET: &str = "](https://matrix.to/#/";
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(start) = rest.find('[') {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let mut label = String::new();
+        let mut chars = after.char_indices();
+        let mut end = None;
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some((_, escaped)) = chars.next() {
+                        label.push(escaped);
+                    }
+                }
+                ']' => {
+                    end = Some(i);
+                    break;
+                }
+                _ => label.push(c),
+            }
+        }
+        let link = end.and_then(|end| {
+            let target = after[end..].strip_prefix(TARGET)?;
+            let close = target.find(')')?;
+            UserId::parse(&target[..close]).ok()?;
+            Some(end + TARGET.len() + close + 1)
+        });
+        match link {
+            Some(consumed) => {
+                output.push_str(&label);
+                rest = &after[consumed..];
+            }
+            None => {
+                output.push('[');
+                rest = after;
+            }
+        }
+    }
+    output.push_str(rest);
+    output
 }
 
 pub(crate) fn thread_root_from_buffer(buffer: &Buffer) -> Option<OwnedEventId> {
@@ -1047,12 +1194,30 @@ impl MatrixRoom {
             self.latest_thread_event_ids.borrow().get(root).cloned()
         });
 
-        make_text_message_content(
+        let markdown = self.config.borrow().input().markdown_input();
+        let (input, mentioned) = if markdown {
+            link_mentions(&input, &self.members.nicks())
+        } else {
+            (input, Vec::new())
+        };
+        let room_mention = mentions_room(&input);
+
+        let content = make_text_message_content(
             input,
-            self.config.borrow().input().markdown_input(),
+            markdown,
             thread_root,
             latest_thread_event,
-        )
+        );
+        if mentioned.is_empty() && !room_mention {
+            return content;
+        }
+
+        let mut content = with_mentions(content, mentioned);
+        // m.mentions replaces the legacy "@room" body rule.
+        if let Some(mentions) = content.mentions.as_mut() {
+            mentions.room = room_mention;
+        }
+        content
     }
 
     fn server(&self) -> Option<MatrixServer> {
@@ -3780,6 +3945,24 @@ fn typing_notice_text(typing_users: &[String]) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn plain_body_names_mentioned_users() {
+        let ada = UserId::parse("@ada:example.org").unwrap();
+        let odd = UserId::parse("@odd:example.org").unwrap();
+        let text = format!(
+            "{}: hi, and {} too [not a link](https://example.org) [x]",
+            mention_link("Ada", &ada),
+            mention_link("ada_*lovelace* [x]", &odd),
+        );
+        assert_eq!(
+            plain_mention_body(&text),
+            "Ada: hi, and ada_*lovelace* [x] too [not a link](https://example.org) [x]"
+        );
+        assert!(mention_link("ada_*x*", &odd).starts_with("[ada\\_\\*x\\*]"));
+    }
+
+    use matrix_sdk::ruma::user_id;
+
     fn text_content(body: &str) -> RoomMessageEventContent {
         RoomMessageEventContent::text_plain(body)
     }
@@ -3808,6 +3991,22 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(json["m.mentions"]["user_ids"][0], "@ada:example.org");
+    }
+
+    #[test]
+    fn at_room_becomes_a_room_mention() {
+        for input in ["@room hi", "hey @room", "(@room)", "@room: now", "`x` @room"] {
+            assert!(mentions_room(input), "{input}");
+        }
+        for input in ["@rooms", "mako@room", "room", "@roomie", "@room_x", "use `@room` here"] {
+            assert!(!mentions_room(input), "{input}");
+        }
+
+        let mut content = with_mentions(text_content("@room hi"), Vec::new());
+        content.mentions.as_mut().expect("m.mentions").room = true;
+        let json = serde_json::to_value(content).unwrap();
+        assert_eq!(json["m.mentions"]["room"], true);
+        assert!(json["m.mentions"].get("user_ids").is_none());
     }
 
     #[test]
@@ -3916,6 +4115,68 @@ mod tests {
         assert_eq!(
             history_page_marker(&HistoryPageResult::Unavailable),
             "matrix_history_page added=0 exhausted=1 state=unavailable"
+        );
+    }
+
+    fn mention_members() -> Vec<(String, OwnedUserId)> {
+        vec![
+            (
+                "mako".to_owned(),
+                user_id!("@makoshark:example.org").to_owned(),
+            ),
+            (
+                "Kaylea Champion".to_owned(),
+                user_id!("@kaylea:example.org").to_owned(),
+            ),
+            (
+                "Jo (@jo:example.org)".to_owned(),
+                user_id!("@jo:example.org").to_owned(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn completed_nicks_become_mention_links() {
+        let (text, mentioned) =
+            link_mentions("mako: see this", &mention_members());
+        assert_eq!(
+            text,
+            "[mako](https://matrix.to/#/@makoshark:example.org): see this"
+        );
+        assert_eq!(
+            mentioned,
+            vec![user_id!("@makoshark:example.org").to_owned()]
+        );
+    }
+
+    #[test]
+    fn at_nicks_become_mention_links() {
+        let (text, mentioned) = link_mentions(
+            "ask @kaylea champion and @Jo (@jo:example.org), not `@mako`",
+            &mention_members(),
+        );
+        assert_eq!(
+            text,
+            "ask [Kaylea Champion](https://matrix.to/#/@kaylea:example.org) \
+             and [Jo](https://matrix.to/#/@jo:example.org), not `@mako`"
+        );
+        assert_eq!(mentioned.len(), 2);
+    }
+
+    #[test]
+    fn non_mentions_are_left_alone() {
+        for input in ["@makoshark hi", "email mako@example.org", "@room hi"] {
+            let (text, mentioned) = link_mentions(input, &mention_members());
+            assert_eq!(text, input);
+            assert!(mentioned.is_empty());
+        }
+    }
+
+    #[test]
+    fn mention_labels_escape_brackets() {
+        assert_eq!(
+            mention_link("a [b]", user_id!("@a:example.org")),
+            "[a \\[b\\]](https://matrix.to/#/@a:example.org)"
         );
     }
 
