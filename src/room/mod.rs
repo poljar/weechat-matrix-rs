@@ -657,7 +657,10 @@ fn mentions_room(input: &str) -> bool {
     input.match_indices("@room").any(|(start, found)| {
         let before = input[..start].chars().last();
         let after = input[start + found.len()..].chars().next();
-        before.is_none_or(|c| c.is_whitespace() || c == '(')
+        // Text in backticks is code, as in `link_mentions`.
+        let in_code = input[..start].matches('`').count() % 2 == 1;
+        !in_code
+            && before.is_none_or(|c| c.is_whitespace() || c == '(')
             && after.is_none_or(|c| !c.is_alphanumeric() && c != '_')
     })
 }
@@ -668,7 +671,7 @@ fn mention_link(nick: &str, user_id: &UserId) -> String {
     let name = nick.strip_suffix(&format!(" ({user_id})")).unwrap_or(nick);
     let mut label = String::with_capacity(name.len());
     for c in name.chars() {
-        if matches!(c, '\\' | '[' | ']') {
+        if matches!(c, '\\' | '[' | ']' | '*' | '_' | '`' | '~') {
             label.push('\\');
         }
         label.push(c);
@@ -683,7 +686,60 @@ fn with_mentions(
     content.mentions = Some(matrix_sdk::ruma::events::Mentions::with_user_ids(
         mentioned_user_ids,
     ));
+    // Like Element, the plain body names the user; the link stays in the
+    // formatted body.
+    if let MessageType::Text(text) = &mut content.msgtype {
+        text.body = plain_mention_body(&text.body);
+    }
     content
+}
+
+/// `text` with each mention link made by `mention_link` replaced by its
+/// display name.
+fn plain_mention_body(text: &str) -> String {
+    const TARGET: &str = "](https://matrix.to/#/";
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(start) = rest.find('[') {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let mut label = String::new();
+        let mut chars = after.char_indices();
+        let mut end = None;
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some((_, escaped)) = chars.next() {
+                        label.push(escaped);
+                    }
+                }
+                ']' => {
+                    end = Some(i);
+                    break;
+                }
+                _ => label.push(c),
+            }
+        }
+        let link = end.and_then(|end| {
+            let target = after[end..].strip_prefix(TARGET)?;
+            let close = target.find(')')?;
+            UserId::parse(&target[..close]).ok()?;
+            Some(end + TARGET.len() + close + 1)
+        });
+        match link {
+            Some(consumed) => {
+                output.push_str(&label);
+                rest = &after[consumed..];
+            }
+            None => {
+                output.push('[');
+                rest = after;
+            }
+        }
+    }
+    output.push_str(rest);
+    output
 }
 
 pub(crate) fn thread_root_from_buffer(buffer: &Buffer) -> Option<OwnedEventId> {
@@ -3929,6 +3985,23 @@ fn typing_notice_text(typing_users: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_body_names_mentioned_users() {
+        let ada = UserId::parse("@ada:example.org").unwrap();
+        let odd = UserId::parse("@odd:example.org").unwrap();
+        let text = format!(
+            "{}: hi, and {} too [not a link](https://example.org) [x]",
+            mention_link("Ada", &ada),
+            mention_link("ada_*lovelace* [x]", &odd),
+        );
+        assert_eq!(
+            plain_mention_body(&text),
+            "Ada: hi, and ada_*lovelace* [x] too [not a link](https://example.org) [x]"
+        );
+        assert!(mention_link("ada_*x*", &odd).starts_with("[ada\\_\\*x\\*]"));
+    }
+
     use matrix_sdk::ruma::user_id;
 
     fn text_content(body: &str) -> RoomMessageEventContent {
@@ -3963,10 +4036,10 @@ mod tests {
 
     #[test]
     fn at_room_becomes_a_room_mention() {
-        for input in ["@room hi", "hey @room", "(@room)", "@room: now"] {
+        for input in ["@room hi", "hey @room", "(@room)", "@room: now", "`x` @room"] {
             assert!(mentions_room(input), "{input}");
         }
-        for input in ["@rooms", "mako@room", "room", "@roomie", "@room_x"] {
+        for input in ["@rooms", "mako@room", "room", "@roomie", "@room_x", "use `@room` here"] {
             assert!(!mentions_room(input), "{input}");
         }
 
