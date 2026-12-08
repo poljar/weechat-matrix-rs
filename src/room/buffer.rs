@@ -23,6 +23,9 @@ use super::{maybe_active_room, SharedRoom};
 
 #[derive(Clone)]
 pub struct RoomBuffer {
+    /// Thread indicator printed after each root in the room buffer, so
+    /// copies of the root in its thread buffer can leave it out.
+    pub(super) thread_indicators: Rc<RefCell<HashMap<OwnedEventId, String>>>,
     room: SharedRoom,
     runtime: Handle,
     pub(super) inner: Rc<RefCell<Option<BufferHandle>>>,
@@ -54,6 +57,7 @@ impl<'a> From<BufferLine<'a>> for LineCopy {
 impl RoomBuffer {
     pub fn new(room: SharedRoom, runtime: Handle) -> Self {
         Self {
+            thread_indicators: Rc::new(RefCell::new(HashMap::new())),
             room,
             runtime,
             inner: Rc::new(RefCell::new(None)),
@@ -201,6 +205,14 @@ impl RoomBuffer {
     }
 
     /// Return whether an event is already rendered in the buffer.
+    /// Whether the room buffer itself, not a thread buffer, shows `event_id`.
+    pub fn room_buffer_contains_event(&self, event_id: &EventId) -> bool {
+        let event_id_tag = Cow::from(event_id.to_tag());
+        self.buffer_handle()
+            .upgrade()
+            .is_ok_and(|buffer| buffer_contains_tag(&buffer, &event_id_tag))
+    }
+
     pub fn contains_event(&self, event_id: &EventId) -> bool {
         let event_id_tag = Cow::from(event_id.to_tag());
 
@@ -285,9 +297,23 @@ impl RoomBuffer {
             return false;
         }
 
-        self.buffer_handle().upgrade().is_ok_and(|buffer| {
+        let copied = self.buffer_handle().upgrade().is_ok_and(|buffer| {
             copy_buffer_line_by_tag(&buffer, thread_buffer, &event_id_tag)
-        })
+        });
+        // The thread indicator belongs to the room buffer only.
+        if let Some(indicator) =
+            self.thread_indicators.borrow().get(thread_root)
+        {
+            for line in thread_buffer.lines() {
+                if line.tags().contains(&event_id_tag) {
+                    let message = line.message().to_string();
+                    if message.contains(indicator.as_str()) {
+                        line.set_message(&message.replacen(indicator.as_str(), "", 1));
+                    }
+                }
+            }
+        }
+        copied
     }
 
     /// Copy a newly rendered root event into its already-open thread buffer.
@@ -367,14 +393,30 @@ impl RoomBuffer {
     /// in the room buffer and any thread buffer showing it. Returns whether a
     /// line was found.
     pub fn set_event_suffix(&self, event_id: &EventId, old: &str, new: &str) -> bool {
+        self.set_event_suffixes(event_id, (old, new), (old, new))
+    }
+
+    /// Like `set_event_suffix`, with one suffix change for the room buffer
+    /// and another for thread buffers.
+    pub fn set_event_suffixes(
+        &self,
+        event_id: &EventId,
+        (room_old, room_new): (&str, &str),
+        (thread_old, thread_new): (&str, &str),
+    ) -> bool {
         let event_id_tag = event_id.to_tag();
         let mut found = self.buffer_handle().upgrade().is_ok_and(|buffer| {
-            set_event_suffix_in_buffer(&buffer, &event_id_tag, old, new)
+            set_event_suffix_in_buffer(&buffer, &event_id_tag, room_old, room_new)
         });
 
         for handle in self.thread_buffers.borrow().values() {
             found |= handle.upgrade().is_ok_and(|buffer| {
-                set_event_suffix_in_buffer(&buffer, &event_id_tag, old, new)
+                set_event_suffix_in_buffer(
+                    &buffer,
+                    &event_id_tag,
+                    thread_old,
+                    thread_new,
+                )
             });
         }
 
@@ -450,18 +492,42 @@ impl RoomBuffer {
         use std::cmp::Ordering;
         let date = lines.get(0).map(|l| l.date()).unwrap_or_default();
 
-        for (line, new) in lines.iter().zip(event.content.lines.iter()) {
+        // A room-buffer copy of a thread reply keeps its `[ID]` label and tag.
+        let copy_tag = lines.first().and_then(|line| {
+            line.tags()
+                .iter()
+                .find(|tag| tag.starts_with("matrix_thread_copy_"))
+                .map(|tag| tag.to_string())
+        });
+        let copy_label = copy_tag.as_ref().and_then(|_| {
+            let message = lines.first()?.message().to_string();
+            let end = message.find(']')?;
+            let space = message[end..].find(' ')? + end;
+            Some(message[..=space].to_owned())
+        });
+
+        for (index, (line, new)) in
+            lines.iter().zip(event.content.lines.iter()).enumerate()
+        {
+            let message = match (&copy_label, index) {
+                (Some(label), 0) => format!("{label}{}", new.message),
+                _ => new.message.clone(),
+            };
             let data = LineData {
                 // Our prefixes always come with a \t character, but when we
                 // replace stuff we're able to replace the prefix and the
                 // message separately, so trim the whitespace in the prefix.
                 prefix: Some(event.prefix.trim_end()),
-                message: Some(&new.message),
+                message: Some(&message),
                 ..Default::default()
             };
 
             line.update(data);
-            let tags: Vec<&str> = new.tags.iter().map(String::as_str).collect();
+            let mut tags: Vec<&str> =
+                new.tags.iter().map(String::as_str).collect();
+            if let Some(tag) = &copy_tag {
+                tags.push(tag);
+            }
             line.set_tags(&tags);
         }
 

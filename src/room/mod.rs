@@ -25,8 +25,10 @@
 mod buffer;
 mod members;
 mod reactions;
+mod threads;
 
 use reactions::{parse_reaction_input, ReactionChange, ReactionInput, Reactions};
+use threads::Threads;
 mod verification;
 
 use buffer::{print_rendered_event_to_buffer, RoomBuffer, SpaceChildSelection};
@@ -357,6 +359,7 @@ pub struct MatrixRoom {
     latest_thread_event_ids: Rc<RefCell<HashMap<OwnedEventId, OwnedEventId>>>,
     typing_users: Rc<RefCell<Vec<String>>>,
     reactions: Rc<RefCell<Reactions>>,
+    threads: Rc<RefCell<Threads>>,
     pending_encrypted_events:
         Rc<RefCell<HashMap<OwnedEventId, PendingEncryptedEvent>>>,
     pending_encrypted_recoveries:
@@ -636,6 +639,50 @@ fn thread_root_from_event(
     })
 }
 
+/// The reply count and latest reply time of a thread summary.
+fn bundled_summary(
+    thread: Option<&matrix_sdk::ruma::events::relation::BundledThread>,
+) -> Option<(u64, Option<MilliSecondsSinceUnixEpoch>)> {
+    let thread = thread?;
+    let latest = thread
+        .latest_event
+        .get_field::<MilliSecondsSinceUnixEpoch>("origin_server_ts")
+        .ok()
+        .flatten();
+    Some((thread.count.into(), latest))
+}
+
+/// The server's thread summary bundled with a root event from sync.
+fn bundled_thread_of_sync(
+    event: &AnySyncMessageLikeEvent,
+) -> Option<(u64, Option<MilliSecondsSinceUnixEpoch>)> {
+    match event {
+        AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(e)) => {
+            bundled_summary(e.unsigned.relations.thread.as_deref())
+        }
+        AnySyncMessageLikeEvent::RoomEncrypted(SyncMessageLikeEvent::Original(e)) => {
+            bundled_summary(e.unsigned.relations.thread.as_deref())
+        }
+        _ => None,
+    }
+}
+
+/// The server's thread summary bundled with a root event from history.
+fn bundled_thread_of_timeline(
+    event: &matrix_sdk::ruma::events::AnyMessageLikeEvent,
+) -> Option<(u64, Option<MilliSecondsSinceUnixEpoch>)> {
+    use matrix_sdk::ruma::events::{AnyMessageLikeEvent, MessageLikeEvent};
+    match event {
+        AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(e)) => {
+            bundled_summary(e.unsigned.relations.thread.as_deref())
+        }
+        AnyMessageLikeEvent::RoomEncrypted(MessageLikeEvent::Original(e)) => {
+            bundled_summary(e.unsigned.relations.thread.as_deref())
+        }
+        _ => None,
+    }
+}
+
 fn rendered_root_to_seed<'a>(
     event_id: Option<&'a EventId>,
     thread_root: Option<&EventId>,
@@ -787,6 +834,7 @@ impl RoomHandle {
             latest_thread_event_ids: Rc::new(RefCell::new(HashMap::new())),
             typing_users: Rc::new(RefCell::new(Vec::new())),
             reactions: Rc::new(RefCell::new(Reactions::default())),
+            threads: Rc::new(RefCell::new(Threads::default())),
             pending_encrypted_events: Rc::new(RefCell::new(HashMap::new())),
             pending_encrypted_recoveries: Rc::new(RefCell::new(HashSet::new())),
             thread_history_in_flight: Rc::new(RefCell::new(HashSet::new())),
@@ -1598,14 +1646,81 @@ impl MatrixRoom {
         }
     }
 
+    /// The thread indicator for `target` if it is a thread root shown in
+    /// the room buffer, empty otherwise.
+    fn thread_indicator(&self, target: &EventId) -> String {
+        let count = self.threads.borrow().reply_count(target);
+        if count == 0 || !self.buffer.room_buffer_contains_event(target) {
+            return String::new();
+        }
+
+        let (id, grown) = self.threads.borrow_mut().short_id(target);
+        for other in grown {
+            self.refresh_reactions(&other);
+        }
+        let color = Weechat::info_get("nick_color_name", &id)
+            .unwrap_or_else(|| "default".to_owned());
+        threads::indicator(
+            &id,
+            count,
+            Weechat::color(&color),
+            Weechat::color("reset"),
+        )
+    }
+
+    /// Note a thread summary or reply carried by an event in the timeline,
+    /// and refresh the root's indicator if a reply was new.
+    fn note_thread_event(
+        &self,
+        event_id: &EventId,
+        ts: MilliSecondsSinceUnixEpoch,
+        thread_root: Option<&EventId>,
+        bundled: Option<(u64, Option<MilliSecondsSinceUnixEpoch>)>,
+    ) {
+        if let Some((count, latest)) = bundled {
+            self.threads.borrow_mut().set_bundled(event_id, count, latest);
+        }
+        if let Some(root) = thread_root {
+            if self.threads.borrow_mut().add_reply(root, event_id, ts) {
+                self.refresh_reactions(root);
+            }
+        }
+    }
+
+    /// Like `note_thread_event`, for an event already in a buffer: also
+    /// refresh its own indicator if it is a root with a summary.
+    fn note_shown_thread_event(
+        &self,
+        event_id: &EventId,
+        ts: MilliSecondsSinceUnixEpoch,
+        thread_root: Option<&EventId>,
+        bundled: Option<(u64, Option<MilliSecondsSinceUnixEpoch>)>,
+    ) {
+        let is_root = bundled.is_some();
+        self.note_thread_event(event_id, ts, thread_root, bundled);
+        if is_root {
+            self.refresh_reactions(event_id);
+        }
+    }
+
     /// Re-attach the reaction suffix after `target` was (re)printed.
     fn reactions_printed(&self, target: &EventId) {
         self.reactions.borrow_mut().forget_rendered(target);
+        self.buffer.thread_indicators.borrow_mut().remove(target);
         self.refresh_reactions(target);
     }
 
-    /// Update the reaction suffix shown after `target`.
+    /// Update the suffix shown after `target`: its thread indicator, in
+    /// the room buffer only, then its reactions.
     fn refresh_reactions(&self, target: &EventId) {
+        let thread_new = self.thread_indicator(target);
+        let thread_old = self
+            .buffer
+            .thread_indicators
+            .borrow()
+            .get(target)
+            .cloned()
+            .unwrap_or_default();
         let (old, new) = {
             let reactions = self.reactions.borrow();
             (
@@ -1619,8 +1734,21 @@ impl MatrixRoom {
             )
         };
 
-        if old != new && self.buffer.set_event_suffix(target, &old, &new) {
+        if (old != new || thread_old != thread_new)
+            && self.buffer.set_event_suffixes(
+                target,
+                (&format!("{thread_old}{old}"), &format!("{thread_new}{new}")),
+                (&old, &new),
+            )
+        {
             self.reactions.borrow_mut().set_rendered(target, new);
+            if thread_new.is_empty() {
+                self.buffer.thread_indicators.borrow_mut().remove(target);
+            } else {
+                self.buffer.thread_indicators
+                    .borrow_mut()
+                    .insert(target.to_owned(), thread_new);
+            }
         }
     }
 
@@ -2020,6 +2148,83 @@ impl MatrixRoom {
         thread_root: Option<&EventId>,
         rendered: RenderedEvent,
     ) {
+        self.print_rendered_event_in_thread(event_id, thread_root, rendered, true)
+    }
+
+    /// Whether thread replies are also shown in this room's buffer.
+    fn thread_replies_in_room(&self) -> bool {
+        let local = self
+            .buffer
+            .buffer_handle()
+            .upgrade()
+            .ok()
+            .and_then(|b| b.get_localvar("thread_replies_in_room").map(|v| v.to_string()));
+        match local.as_deref() {
+            Some("on" | "1" | "true") => true,
+            Some("off" | "0" | "false") => false,
+            _ => self.config.borrow().look().thread_replies_in_room(),
+        }
+    }
+
+    /// Print a copy of thread reply `rendered` in the room buffer, its first
+    /// line tagged `[ID]` in the thread's color, if that option is on.
+    fn print_thread_reply_in_room(
+        &self,
+        root: &EventId,
+        event_id: &EventId,
+        rendered: &RenderedEvent,
+    ) {
+        if !self.thread_replies_in_room()
+            || self.buffer.room_buffer_contains_event(event_id)
+        {
+            return;
+        }
+        let mut copy = rendered.clone();
+        let tag = self.thread_copy_tag(root);
+        let label = self.thread_label(root);
+        for (index, line) in copy.content.lines.iter_mut().enumerate() {
+            if index == 0 {
+                line.message = format!("{label} {}", line.message);
+            }
+            line.tags.push(tag.clone());
+        }
+        self.buffer.print_rendered_event(copy);
+    }
+
+    /// The tag on room-buffer copies of thread replies, naming the thread.
+    fn thread_copy_tag(&self, root: &EventId) -> String {
+        format!("matrix_thread_copy_{}", root.as_str())
+    }
+
+    /// `[ID]` in the thread's color.
+    fn thread_label(&self, root: &EventId) -> String {
+        let (id, grown) = self.threads.borrow_mut().short_id(root);
+        for other in grown {
+            self.refresh_reactions(&other);
+        }
+        let color = Weechat::info_get("nick_color_name", &id)
+            .unwrap_or_else(|| "default".to_owned());
+        format!("{}[{id}]{}", Weechat::color(&color), Weechat::color("reset"))
+    }
+
+    /// Print `rendered` in its thread's buffer, opening that buffer only if
+    /// `open_thread`; a reply from history must not reopen a closed thread.
+    fn print_rendered_event_in_thread(
+        &self,
+        event_id: Option<&EventId>,
+        thread_root: Option<&EventId>,
+        rendered: RenderedEvent,
+        open_thread: bool,
+    ) {
+        if let (Some(root), Some(event_id)) = (thread_root, event_id) {
+            self.print_thread_reply_in_room(root, event_id, &rendered);
+        }
+        if let Some(root) = thread_root {
+            if !open_thread && self.buffer.thread_buffer(root).is_none() {
+                return;
+            }
+        }
+
         if let Some(handle) =
             thread_root.and_then(|root| self.get_or_create_thread_buffer(root))
         {
@@ -3545,6 +3750,15 @@ impl MatrixRoom {
             .expect("Sent out an event that we don't know how to render");
 
         if echo {
+            if let Some(root) = thread_root.as_deref() {
+                self.print_thread_reply_in_room(root, event_id, &rendered);
+                self.note_thread_event(
+                    event_id,
+                    MilliSecondsSinceUnixEpoch::now(),
+                    Some(root),
+                    None,
+                );
+            }
             self.buffer.replace_local_echo(transaction_id, rendered);
 
             if let Some(thread_root) =
@@ -3672,6 +3886,13 @@ impl MatrixRoom {
         } else if !should_render_event(
             self.buffer.contains_event(event.event_id()),
         ) {
+            // Already shown, e.g. restored from WeeChat's log: still count it.
+            self.note_shown_thread_event(
+                event.event_id(),
+                event.origin_server_ts(),
+                thread_root_from_event(event).as_deref(),
+                bundled_thread_of_sync(event),
+            );
             return;
         } else {
             if let Some(rendered) = self.render_sync_message(event).await {
@@ -3688,6 +3909,12 @@ impl MatrixRoom {
                     Some(event.event_id()),
                     thread_root.as_deref(),
                     rendered,
+                );
+                self.note_thread_event(
+                    event.event_id(),
+                    event.origin_server_ts(),
+                    thread_root.as_deref(),
+                    bundled_thread_of_sync(event),
                 );
                 self.reactions_printed(event.event_id());
             }
@@ -3859,6 +4086,15 @@ impl MatrixRoom {
                     },
                 );
 
+                if !event.is_edit() && already_rendered {
+                    self.note_shown_thread_event(
+                        event.event_id(),
+                        send_time,
+                        thread_root.as_deref(),
+                        bundled_thread_of_timeline(event),
+                    );
+                }
+
                 // TODO: Only print out historical events if they aren't edits of
                 // other events.
                 if !event.is_edit() && should_render_event(already_rendered) {
@@ -3876,10 +4112,17 @@ impl MatrixRoom {
                         .await
                     {
                         let line_count = rendered.content.lines.len();
-                        self.print_rendered_event_for_relation(
+                        self.print_rendered_event_in_thread(
                             Some(event.event_id()),
                             thread_root.as_deref(),
                             rendered.add_backlog_tags(),
+                            false,
+                        );
+                        self.note_thread_event(
+                            event.event_id(),
+                            send_time,
+                            thread_root.as_deref(),
+                            bundled_thread_of_timeline(event),
                         );
                         self.reactions_printed(event.event_id());
                         return line_count;
