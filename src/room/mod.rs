@@ -631,6 +631,18 @@ fn thread_root_from_event(
     })
 }
 
+/// The priority of `buffer`'s hotlist entry (0 low to 3 highlight), or
+/// `None` if it is not in the hotlist.
+fn hotlist_priority(buffer: &Buffer) -> Option<i32> {
+    let pointer = Weechat::info_get("buffer", &buffer.full_name())?;
+    Weechat::eval_string_expression(&format!(
+        "${{buffer[{pointer}].hotlist.priority}}"
+    ))
+    .ok()?
+    .parse()
+    .ok()
+}
+
 fn rendered_root_to_seed<'a>(
     event_id: Option<&'a EventId>,
     thread_root: Option<&EventId>,
@@ -1470,17 +1482,33 @@ impl MatrixRoom {
             return;
         }
 
-        let command = if unread == 0 && !marked_unread {
-            "/hotlist remove"
-        } else if mentions > 0 {
-            "/hotlist add highlight"
+        let current = hotlist_priority(&buffer);
+        if unread == 0 && !marked_unread {
+            if current.is_some() {
+                let _ = buffer.run_command("/hotlist remove");
+            }
+            return;
+        }
+
+        let (level, priority) = if mentions > 0 {
+            ("highlight", 3)
         } else if buffer.get_localvar("type").as_deref() == Some("private") {
-            "/hotlist add private"
+            ("private", 2)
         } else {
-            "/hotlist add message"
+            ("message", 1)
         };
 
-        let _ = buffer.run_command(command);
+        // `/hotlist add` adds one to the count each time, and WeeChat has
+        // already counted the message lines, so add only when the level
+        // must change.
+        match current {
+            Some(current) if current == priority => return,
+            Some(current) if current > priority => {
+                let _ = buffer.run_command("/hotlist remove");
+            }
+            _ => {}
+        }
+        let _ = buffer.run_command(&format!("/hotlist add {level}"));
     }
 
     pub fn apply_room_metadata(
