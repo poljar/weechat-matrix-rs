@@ -350,6 +350,9 @@ pub struct MatrixRoom {
     latest_event_id: Rc<RefCell<Option<OwnedEventId>>>,
     latest_read_event_id: Rc<RefCell<Option<OwnedEventId>>>,
     latest_thread_event_ids: Rc<RefCell<HashMap<OwnedEventId, OwnedEventId>>>,
+    /// The newest edit seen in history for each message, applied when the
+    /// message is printed or straight away if it is already shown.
+    history_edits: Rc<RefCell<HashMap<OwnedEventId, HistoryEdit>>>,
     typing_users: Rc<RefCell<Vec<String>>>,
     pending_encrypted_events:
         Rc<RefCell<HashMap<OwnedEventId, PendingEncryptedEvent>>>,
@@ -630,6 +633,30 @@ fn thread_root_from_event(
     })
 }
 
+/// An edit found while loading history.
+#[derive(Clone)]
+struct HistoryEdit {
+    sender: OwnedUserId,
+    sent: MilliSecondsSinceUnixEpoch,
+    content: RoomMessageEventContentWithoutRelation,
+}
+
+/// Keep `edit` for `target` unless a newer edit is already kept. Returns
+/// whether it was kept.
+fn keep_newest_edit(
+    edits: &mut HashMap<OwnedEventId, HistoryEdit>,
+    target: &EventId,
+    edit: HistoryEdit,
+) -> bool {
+    match edits.get(target) {
+        Some(kept) if kept.sent >= edit.sent => false,
+        _ => {
+            edits.insert(target.to_owned(), edit);
+            true
+        }
+    }
+}
+
 fn rendered_root_to_seed<'a>(
     event_id: Option<&'a EventId>,
     thread_root: Option<&EventId>,
@@ -779,6 +806,7 @@ impl RoomHandle {
             latest_event_id: Rc::new(RefCell::new(None)),
             latest_read_event_id: Rc::new(RefCell::new(None)),
             latest_thread_event_ids: Rc::new(RefCell::new(HashMap::new())),
+            history_edits: Rc::new(RefCell::new(HashMap::new())),
             typing_users: Rc::new(RefCell::new(Vec::new())),
             pending_encrypted_events: Rc::new(RefCell::new(HashMap::new())),
             pending_encrypted_recoveries: Rc::new(RefCell::new(HashSet::new())),
@@ -3407,6 +3435,53 @@ impl MatrixRoom {
         self.mark_event_as_read(event_id.to_owned(), false);
     }
 
+    /// An edit found while loading history: keep it if it is the newest
+    /// for its message, and apply it now if the message is already shown
+    /// (for example restored from WeeChat's log).
+    async fn handle_history_edit(
+        &self,
+        event: &matrix_sdk::ruma::events::AnyMessageLikeEvent,
+    ) {
+        let Some((target, content)) = event.get_edit() else {
+            return;
+        };
+        let edit = HistoryEdit {
+            sender: event.sender().to_owned(),
+            sent: event.origin_server_ts(),
+            content: content.clone(),
+        };
+        let target = target.to_owned();
+        if !keep_newest_edit(&mut self.history_edits.borrow_mut(), &target, edit)
+            || !self.buffer.contains_event(&target)
+        {
+            return;
+        }
+
+        let Some(sender) = self.members.get(event.sender()).await else {
+            return;
+        };
+        if let Some(rendered) = self
+            .render_message_content(
+                &target,
+                event.origin_server_ts(),
+                &sender,
+                &AnyMessageLikeEventContent::RoomMessage(
+                    content.clone().with_relation(None),
+                ),
+            )
+            .await
+            .map(|r| {
+                if sender.user_id() == &*self.own_user_id {
+                    r.add_self_tags()
+                } else {
+                    r.add_msg_tags()
+                }
+            })
+        {
+            self.buffer.replace_edit(&target, event.sender(), rendered);
+        }
+    }
+
     async fn handle_edits(&self, event: &AnySyncMessageLikeEvent) {
         // TODO: remove this expect.
         let sender =
@@ -3416,6 +3491,15 @@ impl MatrixRoom {
 
         if let Some((event_id, content)) = event.get_edit() {
             let send_time = event.origin_server_ts();
+            keep_newest_edit(
+                &mut self.history_edits.borrow_mut(),
+                event_id,
+                HistoryEdit {
+                    sender: event.sender().to_owned(),
+                    sent: send_time,
+                    content: content.clone(),
+                },
+            );
 
             if let Some(rendered) = self
                 .render_message_content(
@@ -3675,12 +3759,28 @@ impl MatrixRoom {
                     },
                 );
 
-                // TODO: Only print out historical events if they aren't edits of
-                // other events.
-                if !event.is_edit() && should_render_event(already_rendered) {
+                if event.is_edit() {
+                    self.handle_history_edit(event).await;
+                    return 0;
+                }
+
+                if should_render_event(already_rendered) {
                     let sender = self.members.get(event.sender()).await.expect(
                     "Rendering a message but the sender isn't in the nicklist",
                 );
+                    // History arrives newest first, so a message's latest
+                    // edit can be seen before the message itself.
+                    let content = match self
+                        .history_edits
+                        .borrow()
+                        .get(event.event_id())
+                        .filter(|edit| edit.sender == *event.sender())
+                    {
+                        Some(edit) => AnyMessageLikeEventContent::RoomMessage(
+                            edit.content.clone().with_relation(None),
+                        ),
+                        None => content,
+                    };
 
                     if let Some(rendered) = self
                         .render_message_content(
@@ -3779,6 +3879,24 @@ fn typing_notice_text(typing_users: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_keeps_only_the_newest_edit() {
+        use matrix_sdk::ruma::{event_id, owned_user_id, uint};
+        let edit = |ms: u64, text: &str| HistoryEdit {
+            sender: owned_user_id!("@ada:example.org"),
+            sent: MilliSecondsSinceUnixEpoch(uint!(0) + UInt::new(ms).unwrap()),
+            content: RoomMessageEventContentWithoutRelation::text_plain(text),
+        };
+        let target = event_id!("$msg:example.org");
+        let mut edits = HashMap::new();
+        assert!(keep_newest_edit(&mut edits, target, edit(20, "second")));
+        // An older edit seen later doesn't replace the newer one.
+        assert!(!keep_newest_edit(&mut edits, target, edit(10, "first")));
+        assert!(keep_newest_edit(&mut edits, target, edit(30, "third")));
+        assert_eq!(edits[target].content.msgtype.body(), "third");
+    }
+
 
     fn text_content(body: &str) -> RoomMessageEventContent {
         RoomMessageEventContent::text_plain(body)
