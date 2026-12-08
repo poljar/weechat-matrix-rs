@@ -11,7 +11,7 @@ use weechat::{
 };
 
 use super::{
-    event_selector::select_event,
+    event_selector::{select_event, thread_root_of_copy},
     join::{print_no_join_server_error, JoinCommand},
     parse_and_run,
     verification::VerificationCommand,
@@ -57,7 +57,7 @@ impl MatrixCommand {
             .add_argument("sso-complete <server-name> <login-token>")
             .add_argument("history")
             .add_argument("read")
-            .add_argument("thread <event-id|index|/pattern/>")
+            .add_argument("thread <event-id|$id|index|/pattern/>")
             .add_argument("threads list [all|participated]|more|open <index>")
             .add_argument("version")
             .add_argument("help <matrix-command> [<matrix-subcommand>]")
@@ -308,8 +308,19 @@ Use /matrix [command] help to find out more.\n",
             .expect("Event not set but was required")
             .collect::<Vec<_>>()
             .join(" ");
-        let event_id = match select_event(buffer, &argument) {
-            Ok(event_id) => event_id,
+        // `$ID`, the short ID shown in `[ Thread: ID … ]`, names a thread.
+        let short_root = argument
+            .strip_prefix('$')
+            .filter(|id| !id.contains(':') && id.len() < 20)
+            .and_then(|id| room.thread_root_for_short_id(id));
+        let selected = match short_root {
+            Some(root) => Ok(root),
+            None => select_event(buffer, &argument),
+        };
+        let event_id = match selected {
+            // A thread reply shown in the room opens its own thread.
+            Ok(event_id) => thread_root_of_copy(buffer, &event_id)
+                .unwrap_or(event_id),
             Err(error) => {
                 Weechat::print(&format!(
                     "{}{}: {}",

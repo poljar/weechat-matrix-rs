@@ -36,6 +36,24 @@ pub(crate) fn select_event(
     }
 }
 
+/// The root of the thread whose reply `event_id` is shown as a copy in
+/// the room buffer `buffer`, if it is one.
+pub(crate) fn thread_root_of_copy(
+    buffer: &Buffer,
+    event_id: &EventId,
+) -> Option<OwnedEventId> {
+    let event_tag = format!("{EVENT_ID_TAG_PREFIX}{event_id}");
+    buffer.lines().find_map(|line| {
+        let tags = line.tags();
+        if !tags.iter().any(|tag| tag.as_ref() == event_tag) {
+            return None;
+        }
+        tags.iter()
+            .find_map(|tag| tag.as_ref().strip_prefix("matrix_thread_copy_"))
+            .and_then(|root| EventId::parse(root).ok())
+    })
+}
+
 /// `1`, `0` and `-1` select the latest event; `2` or `-2` the one before.
 fn parse_index(argument: &str) -> Option<usize> {
     let index = argument.parse::<isize>().ok()?;

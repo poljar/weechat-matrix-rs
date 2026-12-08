@@ -2151,6 +2151,11 @@ impl MatrixRoom {
         self.print_rendered_event_in_thread(event_id, thread_root, rendered, true)
     }
 
+    /// The root of the thread with short ID `id`, as shown in its indicator.
+    pub fn thread_root_for_short_id(&self, id: &str) -> Option<OwnedEventId> {
+        self.threads.borrow().root_for_id(id)
+    }
+
     /// Whether thread replies are also shown in this room's buffer.
     fn thread_replies_in_room(&self) -> bool {
         let local = self
