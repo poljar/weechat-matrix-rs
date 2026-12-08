@@ -231,6 +231,30 @@ the room or verification buffer:
 The plugin renders in-room SAS verification requests and shows the emoji or
 decimal short authentication string when it is ready.
 
+# Reactions
+
+Reactions are shown after the message they belong to, with a count per
+emoji; reactions you added are highlighted:
+
+       <alice> lunch at noon? [👍2 😄1]
+
+To react, send `+` followed by an emoji or a `:shortcode:`. A number in front
+picks the nth most recent message instead of the latest; `-` removes your
+reaction:
+
+       +👍
+       +:thumbsup:
+       3+:smile:
+       -:thumbsup:
+
+To complete shortcodes with Tab, add the `matrix_emojis` completion to the
+default template:
+
+       /set weechat.completion.default_template "%(nicks)|%(irc_channels)|%(matrix_emojis)"
+
+Shortcodes in messages, `/me` emotes and edits are replaced with the emoji
+before sending (`matrix-rust.input.emoji_shortcodes`, on by default).
+
 # Matrix Spaces
 
 Space buffers use a `+` prefix in their short name, while ordinary room buffers
@@ -314,6 +338,8 @@ MXID localpart, and `%h` for homeserver.
 `/matrix help [command]` will print information for subcommands, such as `/matrix help server`.
 
 `/matrix threads list [all|participated]` lists the thread roots of the current room, most recent activity first, using the `/_matrix/client/v1/rooms/{roomId}/threads` endpoint. `/matrix threads more` fetches the next page of that listing and `/matrix threads open <n>` opens one of the listed threads in a thread buffer.
+
+A thread's root shows ` [ Thread: ID Replies: N ]` in the room buffer, where ID is a short name unique in the room. With `matrix-rust.look.thread_replies_in_room` on (default off), replies also appear in the room, tagged `[ID]`; a room buffer's local variable `thread_replies_in_room` (`on`/`off`) overrides the option. Thread buffers open for new replies and for `/matrix thread`, not for replies loaded from history, so a closed thread stays closed across restarts.
 
 Room buffers accept normal message input after `/matrix connect [server-name]`
 has completed.
