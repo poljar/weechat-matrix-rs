@@ -1114,11 +1114,39 @@ impl InnerServer {
 
     /// Open the buffer for a new verification flow. A server has one
     /// verification buffer, so the buffers of earlier flows are closed first.
+    /// A request someone else sends while a flow is still in progress is
+    /// cancelled instead, so it can't break the flow; `/verification start`
+    /// (`ours`) replaces it.
     fn new_verification_buffer(
         &self,
         sender: &UserId,
         verification: impl Into<Verification>,
+        ours: bool,
     ) -> Option<VerificationBuffer> {
+        let verification = verification.into();
+        let in_progress = self
+            .verification_buffers
+            .borrow()
+            .values()
+            .any(VerificationBuffer::is_active);
+        if in_progress && !ours {
+            self.print_error(&format!(
+                "Declined a verification request from {sender}: another \
+                 verification is in progress. Finish or cancel it first."
+            ));
+            let connection = self.connection.clone();
+            Weechat::spawn(async move {
+                let Some(connection) = connection.borrow().clone() else {
+                    return;
+                };
+                let _ = connection
+                    .spawn(async move { verification.cancel_flow().await })
+                    .await;
+            })
+            .detach();
+            return None;
+        }
+
         let stale: Vec<VerificationBuffer> = self
             .verification_buffers
             .borrow_mut()
@@ -1845,7 +1873,7 @@ impl InnerServer {
                         .await
                     {
                         if let Some(buffer) =
-                            self.new_verification_buffer(&e.sender, request)
+                            self.new_verification_buffer(&e.sender, request, false)
                         {
                             buffer.handle_event(&event).await;
                             self.verification_buffers.borrow_mut().insert(
@@ -1879,8 +1907,10 @@ impl InnerServer {
                                 if let Some(mut buffer) = buffer {
                                     let _ = buffer.update(sas).await;
                                     buffer.handle_event(&event).await;
-                                } else if let Some(buffer) =
-                                    self.new_verification_buffer(&e.sender, sas)
+                                } else if let Some(buffer) = self
+                                    .new_verification_buffer(
+                                        &e.sender, sas, false,
+                                    )
                                 {
                                     buffer.handle_event(&event).await;
                                     self.verification_buffers
@@ -2779,7 +2809,7 @@ impl InnerServer {
                 if request.room_id().is_none() {
                     let flow_id = request.flow_id().to_owned();
                     if let Some(buffer) =
-                        self.new_verification_buffer(&user_id, request)
+                        self.new_verification_buffer(&user_id, request, true)
                     {
                         self.verification_buffers
                             .borrow_mut()

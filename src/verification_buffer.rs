@@ -95,6 +95,19 @@ impl Verification {
             Verification::Qr(qr) => qr.cancel().await,
         }
     }
+    /// Cancel the flow; the result is ignored by callers that only decline.
+    pub async fn cancel_flow(&self) -> Result<(), Error> {
+        self.cancel().await
+    }
+
+    /// Whether the flow has neither finished nor been cancelled.
+    fn is_active(&self) -> bool {
+        match self {
+            Verification::Request(r) => !r.is_done() && !r.is_cancelled(),
+            Verification::Sas(s) => !s.is_done() && !s.is_cancelled(),
+            Verification::Qr(qr) => !qr.is_done() && !qr.is_cancelled(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -296,6 +309,15 @@ impl VerificationBuffer {
         if let Ok(buffer) = self.buffer.upgrade() {
             buffer.close();
         }
+    }
+
+    /// Whether this buffer's verification is still in progress.
+    pub fn is_active(&self) -> bool {
+        self.inner
+            .verification
+            .borrow()
+            .as_ref()
+            .is_some_and(Verification::is_active)
     }
 
     pub fn release_sdk_state(&self) {
