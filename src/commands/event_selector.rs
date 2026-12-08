@@ -1,6 +1,8 @@
 //! Pick a recent event in a room buffer the way `/reply` and `/redact` do:
 //! by event ID, by 1-based index from the newest event, or by `/pattern/`.
 
+use std::collections::HashSet;
+
 use matrix_sdk::ruma::{EventId, OwnedEventId};
 use weechat::{buffer::Buffer, Weechat};
 
@@ -72,11 +74,21 @@ fn line_event_id(line: &weechat::buffer::BufferLine) -> Option<OwnedEventId> {
         .and_then(|event_id| EventId::parse(event_id).ok())
 }
 
+/// The `index`th most recent event, counting a multi-line message once.
 fn event_id_at_index(buffer: &Buffer, index: usize) -> Option<OwnedEventId> {
-    buffer
-        .lines()
-        .rev()
-        .filter_map(|line| line_event_id(&line))
+    nth_distinct(
+        buffer.lines().rev().filter_map(|line| line_event_id(&line)),
+        index,
+    )
+}
+
+/// The `index`th (1-based) distinct item of `ids`.
+fn nth_distinct<I>(ids: I, index: usize) -> Option<OwnedEventId>
+where
+    I: Iterator<Item = OwnedEventId>,
+{
+    let mut seen = HashSet::new();
+    ids.filter(|id| seen.insert(id.clone()))
         .nth(index.saturating_sub(1))
 }
 
@@ -94,7 +106,20 @@ fn event_id_matching_pattern(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_index, parse_pattern};
+    use matrix_sdk::ruma::owned_event_id;
+
+    use super::{nth_distinct, parse_index, parse_pattern};
+
+    #[test]
+    fn index_counts_each_message_once() {
+        let a = owned_event_id!("$a:x");
+        let b = owned_event_id!("$b:x");
+        // Newest first: a three-line message, then an older one.
+        let ids = || vec![a.clone(), a.clone(), a.clone(), b.clone()].into_iter();
+        assert_eq!(nth_distinct(ids(), 1), Some(a.clone()));
+        assert_eq!(nth_distinct(ids(), 2), Some(b.clone()));
+        assert_eq!(nth_distinct(ids(), 3), None);
+    }
 
     #[test]
     fn index_accepts_recent_event_forms() {
