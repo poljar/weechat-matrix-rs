@@ -216,6 +216,45 @@ config!(
             // Default value.
             "matrix-media-",
         },
+
+        auto_download: bool {
+            // Description.
+            "Download files posted in rooms as they arrive, decrypting files \
+             from encrypted rooms, named <download_prefix><media id>-<file name>",
+            // Default value.
+            false,
+        },
+
+        auto_download_max_size: Integer {
+            // Description.
+            "Largest attachment media.auto_download fetches, in MiB; 0 for \
+             no limit. Larger files can still be fetched with /matrix media \
+             download",
+            // Default value.
+            50,
+            // Range.
+            0..100000,
+        },
+
+        publish_command: String {
+            // Description.
+            "Command run after every media download with the saved file as \
+             its argument; the first line it prints (for example a link) is \
+             shown under the message. Empty disables it",
+            // Default value.
+            "",
+        },
+
+        publish_link_days: Integer {
+            // Description.
+            "How many days a remembered published link is reused before the \
+             file is published again, a little less than the link's own \
+             lifetime; 0 keeps links forever",
+            // Default value.
+            12,
+            // Range: forever to ten years.
+            0..3650,
+        },
     },
 );
 
