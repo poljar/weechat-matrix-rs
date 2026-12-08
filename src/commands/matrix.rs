@@ -2,6 +2,7 @@ use clap::{
     App as Argparse, AppSettings as ArgParseSettings, Arg, ArgMatches,
     SubCommand,
 };
+use matrix_sdk::ruma::EventId;
 use url::Url;
 
 use weechat::{
@@ -59,6 +60,7 @@ impl MatrixCommand {
             .add_argument("read")
             .add_argument("thread <event-id|$id|index|/pattern/>")
             .add_argument("threads list [all|participated]|more|open <index>")
+            .add_argument("cursor reply|thread|id|link <tags>")
             .add_argument("version")
             .add_argument("help <matrix-command> [<matrix-subcommand>]")
             .arguments_description(format!(
@@ -74,6 +76,10 @@ sso-complete: Finish SSO login with a copied loginToken.
               history. Pick the event by ID, by index (1 = latest, 4 = four \
               back) or by /pattern/.
      threads: List the threads of the current room.
+      cursor: Act on the message under the cursor, for cursor-mode keys: \
+              reply puts /reply <event> in the input, thread opens its \
+              thread, id and link insert its event ID or matrix.to link. \
+              <tags> is ${{_chat_line_tags}} in the key binding.
      version: Show version information about weechat-matrix.
      devices: {}
         keys: {}
@@ -293,6 +299,55 @@ Use /matrix [command] help to find out more.\n",
         }
     }
 
+    /// `/matrix cursor <action> <tags>`, run by the cursor-mode keys with
+    /// the tags of the line under the cursor.
+    fn cursor_command(&self, buffer: &Buffer, args: &ArgMatches) {
+        let Some(room) = self.servers.find_room(buffer) else {
+            return;
+        };
+        let tags = args.value_of("tags").unwrap_or_default();
+        let Some(event_id) = tags
+            .split(',')
+            .find_map(|tag| tag.strip_prefix("matrix_id_"))
+            .and_then(|id| EventId::parse(id).ok())
+        else {
+            Weechat::print(&format!(
+                "{}{}: No Matrix message under the cursor.",
+                Weechat::prefix(Prefix::Error),
+                PLUGIN_NAME,
+            ));
+            return;
+        };
+        let insert = |text: &str| {
+            buffer.set_input(text);
+            buffer.set_input_position(text.chars().count() as i32);
+        };
+
+        match args.value_of("action") {
+            Some("reply") => insert(&format!("/reply {event_id} ")),
+            Some("id") => insert(&format!("{}{event_id} ", buffer.input())),
+            Some("link") => insert(&format!(
+                "{}https://matrix.to/#/{}/{event_id} ",
+                buffer.input(),
+                room.room_id()
+            )),
+            Some("thread") => {
+                // A thread reply shown in the room opens its own thread.
+                let root = tags
+                    .split(',')
+                    .find_map(|tag| tag.strip_prefix("matrix_thread_copy_"))
+                    .and_then(|root| EventId::parse(root).ok())
+                    .unwrap_or(event_id);
+                if let Some(handle) = room.open_thread_buffer(&root) {
+                    if let Ok(thread_buffer) = handle.upgrade() {
+                        thread_buffer.switch_to();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn thread_command(&self, buffer: &Buffer, args: &ArgMatches) {
         let Some(room) = self.servers.find_room(buffer) else {
             Weechat::print(&format!(
@@ -447,6 +502,7 @@ Use /matrix [command] help to find out more.\n",
                 .detach();
             }
             ("thread", Some(subargs)) => self.thread_command(buffer, subargs),
+            ("cursor", Some(subargs)) => self.cursor_command(buffer, subargs),
             ("threads", Some(subargs)) => {
                 self.threads_command(buffer, subargs)
             }
@@ -599,6 +655,17 @@ impl CommandCallback for MatrixCommand {
                             .required(true)
                             .multiple(true),
                     ),
+            )
+            .subcommand(
+                SubCommand::with_name("cursor")
+                    .about("Act on the message under the cursor (for cursor-mode keys).")
+                    .setting(ArgParseSettings::AllowLeadingHyphen)
+                    .arg(
+                        Arg::with_name("action")
+                            .possible_values(&["reply", "thread", "id", "link"])
+                            .required(true),
+                    )
+                    .arg(Arg::with_name("tags").required(true)),
             )
             .subcommand(
                 SubCommand::with_name("threads")

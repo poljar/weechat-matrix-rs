@@ -341,6 +341,15 @@ MXID localpart, and `%h` for homeserver.
 
 A thread's root shows ` [ Thread: ID Replies: N ]`, where ID is a short name unique in the room; `/matrix thread $ID` opens that thread. With `matrix-rust.look.thread_replies_in_room` on (default off), replies also appear in the room, tagged `[ID]`; picking one of those, by index or pattern, opens its thread. A room buffer's local variable `thread_replies_in_room` (`on`/`off`) overrides the option. Thread buffers open for new replies and for `/matrix thread`, not for replies loaded from history, so a closed thread stays closed across restarts.
 
+In cursor mode (`/cursor`), keys can act on the message under the cursor
+through `/matrix cursor`. To reply with `R`, open its thread with `T`, and
+insert its event ID with `M` or its link with `L`:
+
+       /key bindctxt cursor @chat(matrix.*):R /matrix cursor reply ${_chat_line_tags};/cursor stop
+       /key bindctxt cursor @chat(matrix.*):T /matrix cursor thread ${_chat_line_tags};/cursor stop
+       /key bindctxt cursor @chat(matrix.*):M /matrix cursor id ${_chat_line_tags};/cursor stop
+       /key bindctxt cursor @chat(matrix.*):L /matrix cursor link ${_chat_line_tags};/cursor stop
+
 `/matrix threads list [all|participated]` lists the thread roots of the current room, most recent activity first, using the `/_matrix/client/v1/rooms/{roomId}/threads` endpoint. `/matrix threads more` fetches the next page of that listing and `/matrix threads open <n>` opens one of the listed threads in a thread buffer.
 
 Room buffers accept normal message input after `/matrix connect [server-name]`
