@@ -561,6 +561,9 @@ fn edit_with_mentions(
             matrix_sdk::ruma::events::Mentions::with_user_ids(mentioned_user_ids);
         mentions.room = room_mention;
         content.mentions = Some(mentions);
+        if let MessageType::Text(text) = &mut content.msgtype {
+            text.body = plain_mention_body(&text.body);
+        }
     }
     content
 }
