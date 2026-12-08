@@ -2030,7 +2030,11 @@ impl MatrixRoom {
         let room = self.room();
         let raw = pending.event.clone();
         let timeline = match connection
-            .spawn(async move { room.decrypt_event(&raw, None).await })
+            .spawn(async move {
+                // Push rules decide whether the decrypted event highlights.
+                let push_ctx = room.push_context().await.ok().flatten();
+                room.decrypt_event(&raw, push_ctx.as_ref()).await
+            })
             .await
         {
             Ok(timeline) => timeline,
