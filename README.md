@@ -337,6 +337,8 @@ MXID localpart, and `%h` for homeserver.
 
 `/matrix help [command]` will print information for subcommands, such as `/matrix help server`.
 
+`/matrix thread <event-id|index|/pattern/>` opens a thread buffer on an event in the current room, picked by event ID, by index (1 = the latest event, 4 = four back) or by `/pattern/`.
+
 `/matrix threads list [all|participated]` lists the thread roots of the current room, most recent activity first, using the `/_matrix/client/v1/rooms/{roomId}/threads` endpoint. `/matrix threads more` fetches the next page of that listing and `/matrix threads open <n>` opens one of the listed threads in a thread buffer.
 
 A thread's root shows ` [ Thread: ID Replies: N ]` in the room buffer, where ID is a short name unique in the room. With `matrix-rust.look.thread_replies_in_room` on (default off), replies also appear in the room, tagged `[ID]`; a room buffer's local variable `thread_replies_in_room` (`on`/`off`) overrides the option. Thread buffers open for new replies and for `/matrix thread`, not for replies loaded from history, so a closed thread stays closed across restarts.
