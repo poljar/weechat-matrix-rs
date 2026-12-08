@@ -627,7 +627,10 @@ fn mentions_room(input: &str) -> bool {
     input.match_indices("@room").any(|(start, found)| {
         let before = input[..start].chars().last();
         let after = input[start + found.len()..].chars().next();
-        before.is_none_or(|c| c.is_whitespace() || c == '(')
+        // Text in backticks is code, as in `link_mentions`.
+        let in_code = input[..start].matches('`').count() % 2 == 1;
+        !in_code
+            && before.is_none_or(|c| c.is_whitespace() || c == '(')
             && after.is_none_or(|c| !c.is_alphanumeric() && c != '_')
     })
 }
@@ -3922,10 +3925,10 @@ mod tests {
 
     #[test]
     fn at_room_becomes_a_room_mention() {
-        for input in ["@room hi", "hey @room", "(@room)", "@room: now"] {
+        for input in ["@room hi", "hey @room", "(@room)", "@room: now", "`x` @room"] {
             assert!(mentions_room(input), "{input}");
         }
-        for input in ["@rooms", "mako@room", "room", "@roomie", "@room_x"] {
+        for input in ["@rooms", "mako@room", "room", "@roomie", "@room_x", "use `@room` here"] {
             assert!(!mentions_room(input), "{input}");
         }
 
