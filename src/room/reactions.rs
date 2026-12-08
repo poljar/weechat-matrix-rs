@@ -14,6 +14,17 @@ struct KeyReactions {
     senders: Vec<(OwnedUserId, OwnedEventId)>,
 }
 
+impl KeyReactions {
+    /// The number of distinct senders.
+    fn sender_count(&self) -> usize {
+        let mut senders: Vec<&OwnedUserId> =
+            self.senders.iter().map(|(s, _)| s).collect();
+        senders.sort();
+        senders.dedup();
+        senders.len()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Reactions {
     /// Target message -> reaction keys in the order they first appeared.
@@ -49,15 +60,12 @@ impl Reactions {
             }
         };
 
-        // One reaction per sender and key counts once.
-        if entry.senders.iter().any(|(s, _)| *s == sender) {
-            self.events.insert(reaction_id, (target, key));
-            return false;
-        }
-
+        // A sender's repeated reaction with one key counts once, but each
+        // is kept so redacting one leaves the others counted.
+        let new_sender = !entry.senders.iter().any(|(s, _)| *s == sender);
         entry.senders.push((sender, reaction_id.clone()));
         self.events.insert(reaction_id, (target, key));
-        true
+        new_sender
     }
 
     /// Forget a redacted reaction. Returns the message it annotated.
@@ -109,7 +117,7 @@ impl Reactions {
         let parts: Vec<String> = keys
             .iter()
             .map(|k| {
-                let text = format!("{}{}", k.key, k.senders.len());
+                let text = format!("{}{}", k.key, k.sender_count());
                 if k.senders.iter().any(|(sender, _)| sender == own_user) {
                     format!("{self_color}{text}{color}")
                 } else {
@@ -229,6 +237,31 @@ mod tests {
             user_id!("@bob:example.org").to_owned(),
         );
         r
+    }
+
+    #[test]
+    fn repeated_reaction_survives_redacting_one_copy() {
+        let mut r = Reactions::default();
+        let target = event_id!("$msg:example.org").to_owned();
+        let alice = user_id!("@alice:example.org").to_owned();
+        let me = user_id!("@me:example.org");
+        assert!(r.add(
+            event_id!("$r1:example.org").to_owned(),
+            target.clone(),
+            "👍".into(),
+            alice.clone()
+        ));
+        assert!(!r.add(
+            event_id!("$r2:example.org").to_owned(),
+            target.clone(),
+            "👍".into(),
+            alice
+        ));
+        assert_eq!(r.suffix(&target, me, "", ""), " [👍1]");
+        r.remove(event_id!("$r1:example.org"));
+        assert_eq!(r.suffix(&target, me, "", ""), " [👍1]");
+        r.remove(event_id!("$r2:example.org"));
+        assert_eq!(r.suffix(&target, me, "", ""), "");
     }
 
     #[test]
