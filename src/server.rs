@@ -2237,18 +2237,22 @@ impl InnerServer {
 
             match result {
                 Ok(()) => print_success(),
-                Err(e) => match c.device_delete_urls(devices.clone()).await {
+                Err(e) => {
+                    // Keep the real error: a wrong password or rate limit
+                    // must not read as "use the account page".
+                    print_fail(e);
                     // OAuth servers (e.g. matrix.org) reject the API call.
-                    Some(urls) => {
+                    if let Some(urls) =
+                        c.device_delete_urls(devices.clone()).await
+                    {
                         for (device, url) in devices.iter().zip(urls) {
                             self.print_error(&format!(
-                                "This server manages devices on its account \
-                                 page; delete {device} at {url}"
+                                "If this server manages devices on its \
+                                 account page, delete {device} at {url}"
                             ));
                         }
                     }
-                    None => print_fail(e),
-                },
+                }
             }
         };
     }
