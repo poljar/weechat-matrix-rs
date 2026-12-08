@@ -2416,6 +2416,8 @@ impl InnerServer {
             .open(&file)
             .and_then(|mut file| file.write_all(&content))
         {
+            // Don't leave a partial file that later reads as complete.
+            let _ = std::fs::remove_file(&file);
             self.print_with_prefix_to(
                 output_buffer.as_ref(),
                 &Weechat::prefix(Prefix::Error),
@@ -2490,12 +2492,12 @@ impl InnerServer {
 
         match result {
             Ok(output) if output.status.success() => {
-                let line = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
+                let line = printable_line(
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .next()
+                        .unwrap_or_default(),
+                );
                 if line.is_empty() {
                     self.print_with_prefix_to(
                         output_buffer.as_ref(),
@@ -2524,7 +2526,7 @@ impl InnerServer {
                     &format!(
                         "The media publish command failed ({}): {}",
                         output.status,
-                        stderr.lines().last().unwrap_or_default().trim()
+                        printable_line(stderr.lines().last().unwrap_or_default())
                     ),
                 );
                 None
@@ -3172,8 +3174,22 @@ impl InnerServer {
     }
 }
 
+/// A command's output line without control characters, which would
+/// otherwise reach the buffer as raw terminal or WeeChat color codes.
+fn printable_line(line: &str) -> String {
+    line.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn publish_output_is_printable() {
+        assert_eq!(
+            super::printable_line(" https://x/f/1\x1b[31m\x19F01 "),
+            "https://x/f/1[31mF01"
+        );
+    }
+
     use super::{
         create_room_request, device_trust_label, missing_alias_action,
         room_id_join_servers, room_key_withheld_message,

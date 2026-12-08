@@ -631,6 +631,13 @@ fn thread_root_from_event(
     })
 }
 
+/// Whether an attachment of `size` bytes is over the auto-download limit
+/// of `max_mib` MiB (0 for none). Files of unknown size are downloaded.
+fn too_large_to_auto_download(size: Option<u64>, max_mib: i64) -> bool {
+    max_mib > 0
+        && size.is_some_and(|size| size > max_mib.max(0) as u64 * 1024 * 1024)
+}
+
 fn rendered_root_to_seed<'a>(
     event_id: Option<&'a EventId>,
     thread_root: Option<&EventId>,
@@ -3520,12 +3527,11 @@ impl MatrixRoom {
                     SyncMessageLikeEvent::Original(message),
                 ) = event
                 {
-                    self.auto_download_media(
-                        &message.content,
-                        thread_root.as_deref(),
+                    self.spawn_auto_download(
+                        message.content.clone(),
+                        thread_root.clone(),
                         false,
-                    )
-                    .await;
+                    );
                 }
             }
         }
@@ -3535,6 +3541,25 @@ impl MatrixRoom {
     /// the room is encrypted, into the media download directory, and show
     /// its published link. A file published before only gets its remembered
     /// link; backlog never downloads, it only shows remembered links.
+    /// Run `auto_download_media` in its own task, so a slow download or
+    /// publish command doesn't hold up sync handling for every room.
+    fn spawn_auto_download(
+        &self,
+        content: RoomMessageEventContent,
+        thread_root: Option<OwnedEventId>,
+        backlog: bool,
+    ) {
+        if !self.config.borrow().media().auto_download() {
+            return;
+        }
+        let room = self.clone();
+        Weechat::spawn(async move {
+            room.auto_download_media(&content, thread_root.as_deref(), backlog)
+                .await
+        })
+        .detach();
+    }
+
     async fn auto_download_media(
         &self,
         content: &RoomMessageEventContent,
@@ -3544,13 +3569,33 @@ impl MatrixRoom {
         if !self.config.borrow().media().auto_download() {
             return;
         }
-        let (source, name) = match &content.msgtype {
-            MessageType::Image(c) => (c.source.clone(), c.filename.clone()),
-            MessageType::File(c) => (c.source.clone(), c.filename.clone()),
-            MessageType::Video(c) => (c.source.clone(), c.filename.clone()),
-            MessageType::Audio(c) => (c.source.clone(), c.filename.clone()),
+        let (source, name, size) = match &content.msgtype {
+            MessageType::Image(c) => (
+                c.source.clone(),
+                c.filename.clone(),
+                c.info.as_ref().and_then(|i| i.size),
+            ),
+            MessageType::File(c) => (
+                c.source.clone(),
+                c.filename.clone(),
+                c.info.as_ref().and_then(|i| i.size),
+            ),
+            MessageType::Video(c) => (
+                c.source.clone(),
+                c.filename.clone(),
+                c.info.as_ref().and_then(|i| i.size),
+            ),
+            MessageType::Audio(c) => (
+                c.source.clone(),
+                c.filename.clone(),
+                c.info.as_ref().and_then(|i| i.size),
+            ),
             _ => return,
         };
+        let max_mib = self.config.borrow().media().auto_download_max_size();
+        if too_large_to_auto_download(size.map(u64::from), max_mib) {
+            return;
+        }
         let name = name.unwrap_or_else(|| content.body().to_owned());
         let Some(server) = self.server() else {
             return;
@@ -3792,12 +3837,11 @@ impl MatrixRoom {
                             message,
                         ) = &content
                         {
-                            self.auto_download_media(
-                                message,
-                                thread_root.as_deref(),
+                            self.spawn_auto_download(
+                                message.clone(),
+                                thread_root.clone(),
                                 true,
-                            )
-                            .await;
+                            );
                         }
                         return line_count;
                     }
@@ -3881,6 +3925,16 @@ fn typing_notice_text(typing_users: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_download_size_limit() {
+        let mib = 1024 * 1024;
+        assert!(!too_large_to_auto_download(Some(50 * mib), 50));
+        assert!(too_large_to_auto_download(Some(50 * mib + 1), 50));
+        assert!(!too_large_to_auto_download(None, 50));
+        assert!(!too_large_to_auto_download(Some(u64::MAX), 0));
+    }
+
 
     fn text_content(body: &str) -> RoomMessageEventContent {
         RoomMessageEventContent::text_plain(body)

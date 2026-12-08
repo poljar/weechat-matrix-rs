@@ -225,6 +225,17 @@ config!(
             false,
         },
 
+        auto_download_max_size: Integer {
+            // Description.
+            "Largest attachment media.auto_download fetches, in MiB; 0 for \
+             no limit. Larger files can still be fetched with /matrix media \
+             download",
+            // Default value.
+            50,
+            // Range.
+            0..100000,
+        },
+
         publish_command: String {
             // Description.
             "Command run after every media download with the saved file as \
