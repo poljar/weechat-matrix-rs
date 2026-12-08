@@ -1,5 +1,7 @@
 use clap::{App as Argparse, AppSettings as ArgParseSettings, Arg};
-use matrix_sdk::ruma::{EventId, OwnedEventId};
+use std::collections::HashSet;
+
+use matrix_sdk::ruma::{EventId, OwnedEventId, UserId};
 use weechat::{
     buffer::Buffer,
     hooks::{Command, CommandCallback, CommandSettings},
@@ -7,12 +9,42 @@ use weechat::{
 };
 
 use super::parse_and_run;
-use crate::Servers;
+use crate::{utils::ToTag, Servers};
 
 const EVENT_ID_TAG_PREFIX: &str = "matrix_id_";
 
 fn message_matches_pattern(message: &str, pattern: &str) -> bool {
     message.contains(pattern)
+}
+
+/// The event ID tagged on a line, if it is an unredacted event.
+fn line_event_id(tags: &[String]) -> Option<OwnedEventId> {
+    if tags.iter().any(|tag| tag == "matrix_redacted") {
+        return None;
+    }
+    tags.iter()
+        .find_map(|tag| tag.strip_prefix(EVENT_ID_TAG_PREFIX))
+        .and_then(|event_id| EventId::parse(event_id).ok())
+}
+
+/// The own user's unredacted events in `lines` (newest first), each once,
+/// keeping those with a line containing `pattern` if one is given.
+fn own_event_ids(
+    lines: &[(Vec<String>, String)],
+    own_tag: &str,
+    pattern: Option<&str>,
+) -> Vec<OwnedEventId> {
+    let mut seen = HashSet::new();
+
+    lines
+        .iter()
+        .filter(|(tags, _)| tags.iter().any(|tag| tag == own_tag))
+        .filter(|(_, text)| {
+            pattern.map_or(true, |p| message_matches_pattern(text, p))
+        })
+        .filter_map(|(tags, _)| line_event_id(tags))
+        .filter(|event_id| seen.insert(event_id.clone()))
+        .collect()
 }
 
 pub struct RedactCommand {
@@ -26,10 +58,11 @@ impl RedactCommand {
             .add_argument("[event-id|index|/pattern/] [reason...]")
             .arguments_description(
                 "event-id: The Matrix event ID to redact.
-    index: 1-based recent unredacted event index. 1, 0, or -1 select the latest \
-           event; 2 or -2 select the event before that.
-  pattern: A case-sensitive substring enclosed in slashes. The most recent \
-           unredacted message containing it is selected.
+    index: 1-based index of your recent unredacted messages. 1, 0, or -1 \
+           select your latest message; 2 or -2 the one before that.
+  pattern: A case-sensitive substring enclosed in slashes, spaces \
+           included. Your most recent unredacted message containing it is \
+           selected. An unclosed pattern is an error.
    reason: Optional reason for the redaction. If no event ID or index is given, \
            all text is used as the reason for redacting the latest unredacted \
            event.",
@@ -43,31 +76,17 @@ impl RedactCommand {
         )
     }
 
-    fn latest_event_id(buffer: &Buffer) -> Option<OwnedEventId> {
-        Self::event_id_at_index(buffer, 1)
-    }
-
-    fn event_id_at_index(
-        buffer: &Buffer,
-        index: usize,
-    ) -> Option<OwnedEventId> {
+    /// The buffer's lines, newest first, as tags and uncolored text.
+    fn lines_newest_first(buffer: &Buffer) -> Vec<(Vec<String>, String)> {
         buffer
             .lines()
             .rev()
-            .filter_map(|line| {
-                let tags = line.tags();
-
-                if tags.iter().any(|tag| tag.as_ref() == "matrix_redacted") {
-                    return None;
-                }
-
-                tags.iter()
-                    .find_map(|tag| {
-                        tag.as_ref().strip_prefix(EVENT_ID_TAG_PREFIX)
-                    })
-                    .and_then(|event_id| EventId::parse(event_id).ok())
+            .map(|line| {
+                let tags =
+                    line.tags().iter().map(|tag| tag.to_string()).collect();
+                (tags, Weechat::remove_color(&line.message()))
             })
-            .nth(index.saturating_sub(1))
+            .collect()
     }
 
     fn parse_index(argument: &str) -> Option<usize> {
@@ -80,57 +99,49 @@ impl RedactCommand {
         }
     }
 
-    fn parse_pattern(argument: &str) -> Result<Option<&str>, String> {
-        let Some(pattern) = argument
-            .strip_prefix('/')
-            .and_then(|argument| argument.strip_suffix('/'))
-        else {
+    /// Split `text` starting with `/pattern/` into the pattern and the
+    /// rest. Text not starting with `/` has no pattern; an unclosed or
+    /// empty pattern is an error, so a typo never redacts the wrong event.
+    fn parse_pattern(text: &str) -> Result<Option<(&str, &str)>, String> {
+        let Some(body) = text.strip_prefix('/') else {
             return Ok(None);
+        };
+        let Some((pattern, rest)) = body.split_once('/') else {
+            return Err(format!(
+                "Unterminated pattern in {text}; use /pattern/ [reason]."
+            ));
         };
 
         if pattern.is_empty() {
             Err("The redaction pattern cannot be empty.".to_owned())
         } else {
-            Ok(Some(pattern))
+            Ok(Some((pattern, rest.trim())))
         }
     }
 
-    fn event_id_matching_pattern(
-        buffer: &Buffer,
-        pattern: &str,
-    ) -> Option<OwnedEventId> {
-        buffer.lines().rev().find_map(|line| {
-            let tags = line.tags();
-
-            if tags.iter().any(|tag| tag.as_ref() == "matrix_redacted")
-                || !message_matches_pattern(
-                    &Weechat::remove_color(&line.message()),
-                    pattern,
-                )
-            {
-                return None;
-            }
-
-            tags.iter()
-                .find_map(|tag| tag.as_ref().strip_prefix(EVENT_ID_TAG_PREFIX))
-                .and_then(|event_id| EventId::parse(event_id).ok())
-        })
-    }
-
+    /// An index, a pattern or no target picks only `own_user_id`'s
+    /// messages; an event ID can name anyone's.
     fn parse_arguments(
         buffer: &Buffer,
+        own_user_id: &UserId,
         arguments: Option<Vec<&str>>,
     ) -> Result<(OwnedEventId, Option<String>), String> {
+        let own_tag = own_user_id.to_tag();
+        let lines = Self::lines_newest_first(buffer);
+        let own = |pattern: Option<&str>| own_event_ids(&lines, &own_tag, pattern);
+        let latest = || {
+            own(None)
+                .into_iter()
+                .next()
+                .ok_or_else(|| "No message of yours to redact.".to_owned())
+        };
+
         let Some(arguments) = arguments else {
-            return Self::latest_event_id(buffer)
-                .map(|event_id| (event_id, None))
-                .ok_or_else(|| "No Matrix event found to redact.".to_owned());
+            return latest().map(|event_id| (event_id, None));
         };
 
         let Some((first, rest)) = arguments.split_first() else {
-            return Self::latest_event_id(buffer)
-                .map(|event_id| (event_id, None))
-                .ok_or_else(|| "No Matrix event found to redact.".to_owned());
+            return latest().map(|event_id| (event_id, None));
         };
 
         if first.starts_with('$') && EventId::parse(*first).is_err() {
@@ -152,30 +163,27 @@ impl RedactCommand {
                 Some(rest.join(" "))
             };
 
-            Self::event_id_at_index(buffer, index)
+            own(None)
+                .into_iter()
+                .nth(index - 1)
                 .map(|event_id| (event_id, reason))
                 .ok_or_else(|| {
-                    format!(
-                        "No Matrix event found at redaction index {}.",
-                        first
-                    )
+                    format!("No message of yours at redaction index {first}.")
                 })
-        } else if let Some(pattern) = Self::parse_pattern(first)? {
-            let reason = if rest.is_empty() {
-                None
-            } else {
-                Some(rest.join(" "))
-            };
+        } else if let Some((pattern, reason)) =
+            Self::parse_pattern(&arguments.join(" "))?
+        {
+            let reason = (!reason.is_empty()).then(|| reason.to_owned());
 
-            Self::event_id_matching_pattern(buffer, pattern)
+            own(Some(pattern))
+                .into_iter()
+                .next()
                 .map(|event_id| (event_id, reason))
                 .ok_or_else(|| {
-                    format!("No unredacted Matrix event matches /{}/.", pattern)
+                    format!("No message of yours matches /{pattern}/.")
                 })
         } else {
-            Self::latest_event_id(buffer)
-                .map(|event_id| (event_id, Some(arguments.join(" "))))
-                .ok_or_else(|| "No Matrix event found to redact.".to_owned())
+            latest().map(|event_id| (event_id, Some(arguments.join(" "))))
         }
     }
 
@@ -200,7 +208,7 @@ impl RedactCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{message_matches_pattern, RedactCommand};
+    use super::{message_matches_pattern, own_event_ids, RedactCommand};
 
     #[test]
     fn redaction_index_accepts_recent_event_forms() {
@@ -220,11 +228,16 @@ mod tests {
     #[test]
     fn redaction_pattern_uses_slash_delimiters() {
         assert_eq!(
-            Ok(Some("needle")),
+            Ok(Some(("needle", ""))),
             RedactCommand::parse_pattern("/needle/")
         );
+        assert_eq!(
+            Ok(Some(("two words", "a reason"))),
+            RedactCommand::parse_pattern("/two words/ a reason")
+        );
         assert_eq!(Ok(None), RedactCommand::parse_pattern("needle"));
-        assert_eq!(Ok(None), RedactCommand::parse_pattern("/needle"));
+        assert!(RedactCommand::parse_pattern("/needle").is_err());
+        assert!(RedactCommand::parse_pattern("/two words").is_err());
     }
 
     #[test]
@@ -232,6 +245,39 @@ mod tests {
         assert_eq!(
             Err("The redaction pattern cannot be empty.".to_owned()),
             RedactCommand::parse_pattern("//")
+        );
+    }
+
+    #[test]
+    fn only_own_messages_are_selected_and_counted_once() {
+        use matrix_sdk::ruma::event_id;
+
+        let line = |event: &str, sender: &str, text: &str| {
+            (
+                vec![
+                    format!("matrix_id_{event}"),
+                    format!("matrix_sender_{sender}"),
+                ],
+                text.to_owned(),
+            )
+        };
+        let me = "@me:example.org";
+        let other = "@other:example.org";
+        let own_tag = format!("matrix_sender_{me}");
+        let lines = vec![
+            line("$c:x", other, "needle latest"),
+            line("$b:x", me, "line two"),
+            line("$b:x", me, "line one needle"),
+            line("$a:x", me, "needle oldest"),
+        ];
+
+        assert_eq!(
+            own_event_ids(&lines, &own_tag, None),
+            vec![event_id!("$b:x").to_owned(), event_id!("$a:x").to_owned()]
+        );
+        assert_eq!(
+            own_event_ids(&lines, &own_tag, Some("needle")).first(),
+            Some(&event_id!("$b:x").to_owned())
         );
     }
 
@@ -265,7 +311,14 @@ impl CommandCallback for RedactCommand {
         parse_and_run(parser, arguments, |matches| {
             let arguments = matches.values_of("arguments").map(|a| a.collect());
 
-            match Self::parse_arguments(buffer, arguments) {
+            let Some(room) = self.servers.find_room(buffer) else {
+                Weechat::print(
+                    "The /redact command needs to be run in a Matrix room buffer.",
+                );
+                return;
+            };
+
+            match Self::parse_arguments(buffer, &room.own_user_id(), arguments) {
                 Ok((event_id, reason)) => self.redact(buffer, event_id, reason),
                 Err(error) => Weechat::print(&format!(
                     "{}{}",

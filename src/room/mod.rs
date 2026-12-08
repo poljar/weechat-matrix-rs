@@ -1477,6 +1477,10 @@ impl MatrixRoom {
         maybe_active_room(&self.room).and_then(|room| room.canonical_alias())
     }
 
+    pub(crate) fn own_user_id(&self) -> OwnedUserId {
+        self.own_user_id.clone()
+    }
+
     pub fn room_id(&self) -> &RoomId {
         self.room_id.as_ref()
     }
