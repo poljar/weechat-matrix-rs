@@ -1317,6 +1317,19 @@ impl MatrixRoom {
         buffer
     }
 
+    /// Open the thread under `thread_root`, known to exist because one of
+    /// its replies is shown, even if the root itself isn't in the buffer.
+    pub fn open_known_thread_buffer(
+        &self,
+        thread_root: &EventId,
+    ) -> Option<BufferHandle> {
+        let buffer = self.get_or_create_thread_buffer(thread_root);
+        if buffer.is_some() {
+            self.resume_thread_continuation(thread_root.to_owned());
+        }
+        buffer
+    }
+
     /// Open the `index`-th (1-based) thread of the last thread listing.
     pub fn open_listed_thread(&self, index: usize) -> Option<BufferHandle> {
         let thread_root = self

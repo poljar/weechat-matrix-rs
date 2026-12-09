@@ -305,7 +305,11 @@ Use /matrix [command] help to find out more.\n",
         let Some(room) = self.servers.find_room(buffer) else {
             return;
         };
-        let tags = args.value_of("tags").unwrap_or_default();
+        let tags = args
+            .values_of("tags")
+            .map(|words| words.collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        let tags = tags.as_str();
         let Some(event_id) = tags
             .split(',')
             .find_map(|tag| tag.strip_prefix("matrix_id_"))
@@ -332,16 +336,30 @@ Use /matrix [command] help to find out more.\n",
                 room.room_id()
             )),
             Some("thread") => {
-                // A thread reply shown in the room opens its own thread.
-                let root = tags
+                // A thread reply shown in the room opens its own thread,
+                // even when its root is older than the loaded history.
+                let copied_root = tags
                     .split(',')
                     .find_map(|tag| tag.strip_prefix("matrix_thread_copy_"))
-                    .and_then(|root| EventId::parse(root).ok())
-                    .unwrap_or(event_id);
-                if let Some(handle) = room.open_thread_buffer(&root) {
-                    if let Ok(thread_buffer) = handle.upgrade() {
-                        thread_buffer.switch_to();
-                    }
+                    .and_then(|root| EventId::parse(root).ok());
+                let handle = match &copied_root {
+                    Some(root) => room.open_known_thread_buffer(root),
+                    None => room.open_thread_buffer(&event_id),
+                };
+                let opened = handle.is_some_and(|handle| {
+                    handle
+                        .upgrade()
+                        .map(|thread_buffer| thread_buffer.switch_to())
+                        .is_ok()
+                });
+                match opened {
+                    true => {}
+                    false => Weechat::print(&format!(
+                        "{}{}: Can't open the thread of {}.",
+                        Weechat::prefix(Prefix::Error),
+                        PLUGIN_NAME,
+                        copied_root.as_deref().unwrap_or(&event_id),
+                    )),
                 }
             }
             _ => {}
@@ -665,7 +683,8 @@ impl CommandCallback for MatrixCommand {
                             .possible_values(&["reply", "thread", "id", "link"])
                             .required(true),
                     )
-                    .arg(Arg::with_name("tags").required(true)),
+                    // Tags hold display names, which may contain spaces.
+                    .arg(Arg::with_name("tags").required(true).multiple(true)),
             )
             .subcommand(
                 SubCommand::with_name("threads")
