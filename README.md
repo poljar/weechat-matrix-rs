@@ -231,6 +231,30 @@ the room or verification buffer:
 The plugin renders in-room SAS verification requests and shows the emoji or
 decimal short authentication string when it is ready.
 
+# Reactions
+
+Reactions are shown after the message they belong to, with a count per
+emoji; reactions you added are highlighted:
+
+       <alice> lunch at noon? [👍2 😄1]
+
+To react, send `+` followed by an emoji or a `:shortcode:`. A number in front
+picks the nth most recent message instead of the latest; `-` removes your
+reaction:
+
+       +👍
+       +:thumbsup:
+       3+:smile:
+       -:thumbsup:
+
+To complete shortcodes with Tab, add the `matrix_emojis` completion to the
+default template:
+
+       /set weechat.completion.default_template "%(nicks)|%(irc_channels)|%(matrix_emojis)"
+
+Shortcodes in messages, `/me` emotes and edits are replaced with the emoji
+before sending (`matrix-rust.input.emoji_shortcodes`, on by default).
+
 # Matrix Spaces
 
 Space buffers use a `+` prefix in their short name, while ordinary room buffers
@@ -312,6 +336,19 @@ MXID localpart, and `%h` for homeserver.
 `/help matrix` will print information about the `/matrix` command.
 
 `/matrix help [command]` will print information for subcommands, such as `/matrix help server`.
+
+`/matrix thread <event-id|index|/pattern/>` opens a thread buffer on an event in the current room, picked by event ID, by index (1 = the latest event, 4 = four back) or by `/pattern/`.
+
+A thread's root shows ` [ Thread: ID Replies: N ]`, where ID is a short name unique in the room; `/matrix thread $ID` opens that thread. With `matrix-rust.look.thread_replies_in_room` on (default off), replies also appear in the room, tagged `[ID]`; picking one of those, by index or pattern, opens its thread. A room buffer's local variable `thread_replies_in_room` (`on`/`off`) overrides the option. Thread buffers open for new replies and for `/matrix thread`, not for replies loaded from history, so a closed thread stays closed across restarts.
+
+In cursor mode (`/cursor`), keys can act on the message under the cursor
+through `/matrix cursor`. To reply with `R`, open its thread with `T`, and
+insert its event ID with `M` or its link with `L`:
+
+       /key bindctxt cursor @chat(matrix.*):R /matrix cursor reply ${_chat_line_tags};/cursor stop
+       /key bindctxt cursor @chat(matrix.*):T /matrix cursor thread ${_chat_line_tags};/cursor stop
+       /key bindctxt cursor @chat(matrix.*):M /matrix cursor id ${_chat_line_tags};/cursor stop
+       /key bindctxt cursor @chat(matrix.*):L /matrix cursor link ${_chat_line_tags};/cursor stop
 
 `/matrix threads list [all|participated]` lists the thread roots of the current room, most recent activity first, using the `/_matrix/client/v1/rooms/{roomId}/threads` endpoint. `/matrix threads more` fetches the next page of that listing and `/matrix threads open <n>` opens one of the listed threads in a thread buffer.
 

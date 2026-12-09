@@ -84,6 +84,15 @@ config!(
     "matrix-rust",
 
     Section look {
+        thread_replies_in_room: bool {
+            // Description.
+            "Show thread replies in the room buffer too, tagged with their \
+             thread's ID; a room buffer's local variable \
+             thread_replies_in_room (on/off) overrides it",
+            // Default value.
+            false,
+        },
+
         encrypted_room_sign: String {
             // Description.
             "A sign that is used to show that the current room is encrypted",
@@ -202,6 +211,14 @@ config!(
         markdown_input: bool {
             // Description
             "Should the input be parsed as markdown",
+            // Default value.
+            true,
+        },
+
+        emoji_shortcodes: bool {
+            // Description
+            "Replace :shortcode: with the emoji in sent messages, emotes \
+             and edits",
             // Default value.
             true,
         },

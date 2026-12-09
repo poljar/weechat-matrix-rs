@@ -2,9 +2,9 @@ use clap::{
     App as Argparse, AppSettings as ArgParseSettings, Arg, ArgMatches,
     SubCommand,
 };
+use matrix_sdk::ruma::EventId;
 use url::Url;
 
-use matrix_sdk::ruma::EventId;
 use weechat::{
     buffer::Buffer,
     hooks::{Command, CommandCallback, CommandSettings},
@@ -12,6 +12,7 @@ use weechat::{
 };
 
 use super::{
+    event_selector::{select_event, thread_root_of_copy},
     join::{print_no_join_server_error, JoinCommand},
     parse_and_run,
     verification::VerificationCommand,
@@ -57,8 +58,9 @@ impl MatrixCommand {
             .add_argument("sso-complete <server-name> <login-token>")
             .add_argument("history")
             .add_argument("read")
-            .add_argument("thread <event-id>")
+            .add_argument("thread <event-id|$id|index|/pattern/>")
             .add_argument("threads list [all|participated]|more|open <index>")
+            .add_argument("cursor reply|thread|id|link <tags>")
             .add_argument("version")
             .add_argument("help <matrix-command> [<matrix-subcommand>]")
             .arguments_description(format!(
@@ -70,8 +72,14 @@ impl MatrixCommand {
 sso-complete: Finish SSO login with a copied loginToken.
      history: Load an older page of messages in the current room.
         read: Mark the current room as read.
-      thread: Open a thread buffer and load its complete history.
+      thread: Open a thread buffer on an event and load its complete \
+              history. Pick the event by ID, by index (1 = latest, 4 = four \
+              back) or by /pattern/.
      threads: List the threads of the current room.
+      cursor: Act on the message under the cursor, for cursor-mode keys: \
+              reply puts /reply <event> in the input, thread opens its \
+              thread, id and link insert its event ID or matrix.to link. \
+              <tags> is ${{_chat_line_tags}} in the key binding.
      version: Show version information about weechat-matrix.
      devices: {}
         keys: {}
@@ -291,6 +299,73 @@ Use /matrix [command] help to find out more.\n",
         }
     }
 
+    /// `/matrix cursor <action> <tags>`, run by the cursor-mode keys with
+    /// the tags of the line under the cursor.
+    fn cursor_command(&self, buffer: &Buffer, args: &ArgMatches) {
+        let Some(room) = self.servers.find_room(buffer) else {
+            return;
+        };
+        let tags = args
+            .values_of("tags")
+            .map(|words| words.collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        let tags = tags.as_str();
+        let Some(event_id) = tags
+            .split(',')
+            .find_map(|tag| tag.strip_prefix("matrix_id_"))
+            .and_then(|id| EventId::parse(id).ok())
+        else {
+            Weechat::print(&format!(
+                "{}{}: No Matrix message under the cursor.",
+                Weechat::prefix(Prefix::Error),
+                PLUGIN_NAME,
+            ));
+            return;
+        };
+        let insert = |text: &str| {
+            buffer.set_input(text);
+            buffer.set_input_position(text.chars().count() as i32);
+        };
+
+        match args.value_of("action") {
+            Some("reply") => insert(&format!("/reply {event_id} ")),
+            Some("id") => insert(&format!("{}{event_id} ", buffer.input())),
+            Some("link") => insert(&format!(
+                "{}https://matrix.to/#/{}/{event_id} ",
+                buffer.input(),
+                room.room_id()
+            )),
+            Some("thread") => {
+                // A thread reply shown in the room opens its own thread,
+                // even when its root is older than the loaded history.
+                let copied_root = tags
+                    .split(',')
+                    .find_map(|tag| tag.strip_prefix("matrix_thread_copy_"))
+                    .and_then(|root| EventId::parse(root).ok());
+                let handle = match &copied_root {
+                    Some(root) => room.open_known_thread_buffer(root),
+                    None => room.open_thread_buffer(&event_id),
+                };
+                let opened = handle.is_some_and(|handle| {
+                    handle
+                        .upgrade()
+                        .map(|thread_buffer| thread_buffer.switch_to())
+                        .is_ok()
+                });
+                match opened {
+                    true => {}
+                    false => Weechat::print(&format!(
+                        "{}{}: Can't open the thread of {}.",
+                        Weechat::prefix(Prefix::Error),
+                        PLUGIN_NAME,
+                        copied_root.as_deref().unwrap_or(&event_id),
+                    )),
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn thread_command(&self, buffer: &Buffer, args: &ArgMatches) {
         let Some(room) = self.servers.find_room(buffer) else {
             Weechat::print(&format!(
@@ -300,17 +375,34 @@ Use /matrix [command] help to find out more.\n",
             ));
             return;
         };
-        let event_id = args
-            .value_of("event-id")
-            .expect("Event ID not set but was required");
-        let Ok(event_id) = EventId::parse(event_id) else {
-            Weechat::print(&format!(
-                "{}{}: Invalid Matrix event ID: {}",
-                Weechat::prefix(Prefix::Error),
-                PLUGIN_NAME,
-                event_id,
-            ));
-            return;
+        // A /pattern/ may contain spaces, which the parser split into words.
+        let argument = args
+            .values_of("event")
+            .expect("Event not set but was required")
+            .collect::<Vec<_>>()
+            .join(" ");
+        // `$ID`, the short ID shown in `[ Thread: ID … ]`, names a thread.
+        let short_root = argument
+            .strip_prefix('$')
+            .filter(|id| !id.contains(':') && id.len() < 20)
+            .and_then(|id| room.thread_root_for_short_id(id));
+        let selected = match short_root {
+            Some(root) => Ok(root),
+            None => select_event(buffer, &argument),
+        };
+        let event_id = match selected {
+            // A thread reply shown in the room opens its own thread.
+            Ok(event_id) => thread_root_of_copy(buffer, &event_id)
+                .unwrap_or(event_id),
+            Err(error) => {
+                Weechat::print(&format!(
+                    "{}{}: {}",
+                    Weechat::prefix(Prefix::Error),
+                    PLUGIN_NAME,
+                    error,
+                ));
+                return;
+            }
         };
 
         if let Some(handle) = room.open_thread_buffer(&event_id) {
@@ -428,6 +520,7 @@ Use /matrix [command] help to find out more.\n",
                 .detach();
             }
             ("thread", Some(subargs)) => self.thread_command(buffer, subargs),
+            ("cursor", Some(subargs)) => self.cursor_command(buffer, subargs),
             ("threads", Some(subargs)) => {
                 self.threads_command(buffer, subargs)
             }
@@ -573,11 +666,25 @@ impl CommandCallback for MatrixCommand {
             .subcommand(
                 SubCommand::with_name("thread")
                     .about("Open a thread buffer and load its history.")
+                    .setting(ArgParseSettings::AllowLeadingHyphen)
                     .arg(
-                        Arg::with_name("event-id")
-                            .value_name("event-id")
-                            .required(true),
+                        Arg::with_name("event")
+                            .value_name("event-id|index|/pattern/")
+                            .required(true)
+                            .multiple(true),
                     ),
+            )
+            .subcommand(
+                SubCommand::with_name("cursor")
+                    .about("Act on the message under the cursor (for cursor-mode keys).")
+                    .setting(ArgParseSettings::AllowLeadingHyphen)
+                    .arg(
+                        Arg::with_name("action")
+                            .possible_values(&["reply", "thread", "id", "link"])
+                            .required(true),
+                    )
+                    // Tags hold display names, which may contain spaces.
+                    .arg(Arg::with_name("tags").required(true).multiple(true)),
             )
             .subcommand(
                 SubCommand::with_name("threads")
