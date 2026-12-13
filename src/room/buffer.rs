@@ -449,7 +449,10 @@ impl RoomBuffer {
 
         match lines.len().cmp(&event.content.lines.len()) {
             Ordering::Greater => {
+                // WeeChat can't delete a line, so blank the leftovers,
+                // sender included.
                 for line in &lines[event.content.lines.len()..] {
+                    line.set_prefix("");
                     line.set_message("");
                 }
             }
