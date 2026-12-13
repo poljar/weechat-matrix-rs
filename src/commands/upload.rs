@@ -43,9 +43,10 @@ impl CommandRunCallback for UploadCommand {
 
         if path.is_empty() {
             Weechat::print("Usage: /upload <file>");
-            return ReturnCode::Ok;
+            return ReturnCode::OkEat;
         }
 
+        // Handled here, so WeeChat mustn't also report it as unknown.
         let path = PathBuf::from(Weechat::expand_home(path));
         let thread_root = thread_root_from_buffer(buffer);
         Weechat::spawn(
@@ -53,6 +54,6 @@ impl CommandRunCallback for UploadCommand {
         )
         .detach();
 
-        ReturnCode::Ok
+        ReturnCode::OkEat
     }
 }
