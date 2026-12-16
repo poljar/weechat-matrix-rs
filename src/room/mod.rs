@@ -1251,19 +1251,25 @@ impl MatrixRoom {
 
     pub fn close_thread_buffer(&self, buffer: &Buffer) -> bool {
         if let Some(thread_root) = self.buffer.thread_root_for_buffer(buffer) {
-            self.buffer.remove_thread_buffer(&thread_root);
-            self.thread_history_in_flight
-                .borrow_mut()
-                .remove(&thread_root);
-            self.thread_history_loaded.borrow_mut().remove(&thread_root);
-            self.latest_thread_event_ids
-                .borrow_mut()
-                .remove(&thread_root);
+            self.forget_thread_buffer(&thread_root);
             buffer.close();
             true
         } else {
             false
         }
+    }
+
+    /// Drop the state of a closed thread buffer, so reopening it loads the
+    /// thread's history again.
+    fn forget_thread_buffer(&self, thread_root: &EventId) {
+        self.buffer.remove_thread_buffer(thread_root);
+        self.thread_history_in_flight
+            .borrow_mut()
+            .remove(thread_root);
+        self.thread_history_loaded.borrow_mut().remove(thread_root);
+        self.latest_thread_event_ids
+            .borrow_mut()
+            .remove(thread_root);
     }
 
     /// Print the first page of the threads of this room.
@@ -1798,7 +1804,15 @@ impl MatrixRoom {
 
         let buffer_handle = BufferBuilderAsync::new(&buffer_name)
             .input_callback(self.clone())
-            .close_callback(|_weechat: &Weechat, _buffer: &Buffer| Ok(()))
+            .close_callback({
+                // Covers /close too, which bypasses close_thread_buffer.
+                let room = self.clone();
+                let thread_root = thread_root.to_owned();
+                move |_weechat: &Weechat, _buffer: &Buffer| {
+                    room.forget_thread_buffer(&thread_root);
+                    Ok(())
+                }
+            })
             .build()
             .ok()?;
         let buffer = buffer_handle.upgrade().ok()?;
@@ -1841,6 +1855,8 @@ impl MatrixRoom {
             }
         }
 
+        // A new buffer has none of the thread, so always load it in full.
+        self.thread_history_loaded.borrow_mut().remove(thread_root);
         self.fetch_thread_history(thread_root.to_owned());
 
         Some(buffer_handle)
