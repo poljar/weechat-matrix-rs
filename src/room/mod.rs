@@ -3596,16 +3596,10 @@ impl MatrixRoom {
             }
         }
 
-        let is_current = self
-            .buffer_handle()
-            .upgrade()
-            .map(|buffer| {
-                // Sync callbacks run on WeeChat's main thread, so the global
-                // context is valid for this immediate buffer comparison.
-                buffer == unsafe { Weechat::weechat() }.current_buffer()
-            })
-            .unwrap_or(false);
-        if is_current {
+        // Sync callbacks run on WeeChat's main thread, so the global context
+        // is valid here. Thread buffers count too.
+        let current = unsafe { Weechat::weechat() }.current_buffer();
+        if self.owns_buffer(&current) {
             self.mark_as_read_silent();
         }
     }
