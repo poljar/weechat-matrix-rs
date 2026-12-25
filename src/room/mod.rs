@@ -28,6 +28,7 @@ mod verification;
 
 use buffer::{print_rendered_event_to_buffer, RoomBuffer, SpaceChildSelection};
 use members::Members;
+pub(crate) use buffer::sender_in_buffer;
 pub use members::WeechatRoomMember;
 use tokio::runtime::Handle;
 use tracing::{debug, trace, warn};
@@ -1894,10 +1895,24 @@ impl MatrixRoom {
         Some(rendered)
     }
 
-    async fn load_reply_context(
+    /// Whom a reply to `event_id` should mention: its sender, looked up if
+    /// not known, unless that is us.
+    pub(crate) async fn reply_mention(
         &self,
         event_id: &EventId,
-    ) -> Option<ResolvedReplyContext> {
+        sender: Option<OwnedUserId>,
+    ) -> Option<OwnedUserId> {
+        let sender = match sender {
+            Some(sender) => sender,
+            None => self.load_reply_details(event_id).await?.0,
+        };
+        (sender != *self.own_user_id).then_some(sender)
+    }
+
+    async fn load_reply_details(
+        &self,
+        event_id: &EventId,
+    ) -> Option<(OwnedUserId, Option<String>)> {
         let connection = self.connection.borrow().as_ref().cloned()?;
         let room = self.room();
         let event_id = event_id.to_owned();
@@ -1908,7 +1923,14 @@ impl MatrixRoom {
             .await
             .ok()?;
         let event = timeline_event.raw().deserialize().ok()?;
-        let (sender_id, body) = reply_event_details(event)?;
+        reply_event_details(event)
+    }
+
+    async fn load_reply_context(
+        &self,
+        event_id: &EventId,
+    ) -> Option<ResolvedReplyContext> {
+        let (sender_id, body) = self.load_reply_details(event_id).await?;
         let sender = self
             .members
             .get(&sender_id)
