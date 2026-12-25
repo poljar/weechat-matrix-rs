@@ -3,8 +3,9 @@ use matrix_sdk::ruma::{
     events::{
         relation::{InReplyTo, Reply, Thread},
         room::message::{Relation, RoomMessageEventContent},
+        Mentions,
     },
-    EventId, OwnedEventId,
+    EventId, OwnedEventId, OwnedUserId,
 };
 use weechat::{
     buffer::Buffer,
@@ -13,7 +14,7 @@ use weechat::{
 };
 
 use super::parse_and_run;
-use crate::Servers;
+use crate::{room::sender_in_buffer, Servers};
 
 const EVENT_ID_TAG_PREFIX: &str = "matrix_id_";
 
@@ -197,9 +198,17 @@ impl ReplyCommand {
             let thread_root = buffer
                 .get_localvar("thread_root")
                 .and_then(|root| EventId::parse(root.as_ref()).ok());
+            let content = room.text_message_content(buffer, message);
+            let sender = sender_in_buffer(buffer, &event_id);
             Weechat::spawn(async move {
-                room.send_message(reply_content(event_id, message, thread_root))
-                    .await
+                let mention = room.reply_mention(&event_id, sender).await;
+                room.send_message(reply_content(
+                    content,
+                    event_id,
+                    thread_root,
+                    mention,
+                ))
+                .await
             })
             .detach();
         } else {
@@ -230,12 +239,16 @@ impl CommandCallback for ReplyCommand {
     }
 }
 
+/// Make `content` a reply to `event_id` that also mentions `mention`.
 fn reply_content(
+    mut content: RoomMessageEventContent,
     event_id: OwnedEventId,
-    message: String,
     thread_root: Option<OwnedEventId>,
+    mention: Option<OwnedUserId>,
 ) -> RoomMessageEventContent {
-    let mut content = RoomMessageEventContent::text_plain(message);
+    if let Some(user_id) = mention {
+        content = content.add_mentions(Mentions::with_user_ids([user_id]));
+    }
     content.relates_to = Some(match thread_root {
         Some(thread_root) => {
             Relation::Thread(Thread::plain(thread_root, event_id))
@@ -247,7 +260,13 @@ fn reply_content(
 
 #[cfg(test)]
 mod tests {
-    use matrix_sdk::ruma::{events::room::message::Relation, owned_event_id};
+    use matrix_sdk::ruma::{
+        events::{
+            room::message::{Relation, RoomMessageEventContent},
+            Mentions,
+        },
+        owned_event_id, owned_user_id,
+    };
 
     use super::{message_matches_pattern, reply_content, ReplyCommand};
 
@@ -291,8 +310,12 @@ mod tests {
     #[test]
     fn reply_content_sets_reply_relation() {
         let event_id = owned_event_id!("$replyevent:example.org");
-        let content =
-            reply_content(event_id.clone(), "Thanks".to_owned(), None);
+        let content = reply_content(
+            RoomMessageEventContent::text_plain("Thanks"),
+            event_id.clone(),
+            None,
+            None,
+        );
 
         let Some(Relation::Reply(reply)) = content.relates_to else {
             panic!("reply command must create a Matrix reply relation");
@@ -332,9 +355,10 @@ mod tests {
         let event_id = owned_event_id!("$replyevent:example.org");
         let thread_root = owned_event_id!("$threadroot:example.org");
         let content = reply_content(
+            RoomMessageEventContent::text_plain("Thanks"),
             event_id.clone(),
-            "Thanks".to_owned(),
             Some(thread_root.clone()),
+            None,
         );
 
         let Some(Relation::Thread(thread)) = content.relates_to else {
@@ -347,6 +371,29 @@ mod tests {
             thread.in_reply_to.expect("fallback reply target").event_id
         );
         assert!(thread.is_falling_back);
+    }
+
+    #[test]
+    fn replies_mention_the_sender_and_keep_other_mentions() {
+        let alice = owned_user_id!("@alice:example.org");
+        let bob = owned_user_id!("@bob:example.org");
+        let content = reply_content(
+            RoomMessageEventContent::text_markdown("**Thanks**")
+                .add_mentions(Mentions::with_user_ids([bob.clone()])),
+            owned_event_id!("$replyevent:example.org"),
+            None,
+            Some(alice.clone()),
+        );
+
+        let json = serde_json::to_value(&content).unwrap();
+        assert_eq!("<strong>Thanks</strong>", json["formatted_body"]);
+        assert_eq!(
+            "$replyevent:example.org",
+            json["m.relates_to"]["m.in_reply_to"]["event_id"]
+        );
+        let user_ids = content.mentions.unwrap().user_ids;
+        assert_eq!(2, user_ids.len());
+        assert!(user_ids.contains(&alice) && user_ids.contains(&bob));
     }
 
     #[test]

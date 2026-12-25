@@ -175,12 +175,8 @@ impl RoomBuffer {
     pub fn reply_sender_id(&self, event_id: &EventId) -> Option<OwnedUserId> {
         let buffer_handle = self.buffer_handle();
         let buffer = buffer_handle.upgrade().ok()?;
-        let event_id_tag = Cow::from(event_id.to_tag());
-        let line = buffer
-            .lines()
-            .rfind(|line| line.tags().contains(&event_id_tag))?;
 
-        reply_sender_id_from_tags(&line.tags())
+        sender_in_buffer(&buffer, event_id)
     }
 
     /// Count printed lines after an event that is still visible in a buffer.
@@ -903,6 +899,19 @@ fn sanitize_thread_id(thread_root: &EventId) -> String {
     }
 
     sanitized
+}
+
+/// The sender of `event_id` if `buffer` shows that event.
+pub(crate) fn sender_in_buffer(
+    buffer: &Buffer,
+    event_id: &EventId,
+) -> Option<OwnedUserId> {
+    let event_id_tag = Cow::from(event_id.to_tag());
+    let line = buffer
+        .lines()
+        .rfind(|line| line.tags().contains(&event_id_tag))?;
+
+    reply_sender_id_from_tags(&line.tags())
 }
 
 fn reply_sender_id_from_tags<T: AsRef<str>>(tags: &[T]) -> Option<OwnedUserId> {
